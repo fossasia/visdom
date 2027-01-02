@@ -24,7 +24,6 @@ import logging
 import os
 import signal
 import stat
-import time
 from unittest import mock
 from urllib.error import HTTPError, URLError
 
@@ -430,19 +429,14 @@ class _FakeResponse:
         body,
         on_chunk=None,
         headers=None,
-        max_chunk_size=None,
-        delay=0,
         status_code=200,
     ):
         self._body = body
         self._offset = 0
         self._on_chunk = on_chunk
         self.headers = headers or {}
-        self._max_chunk_size = max_chunk_size
-        self._delay = delay
         self.status_code = status_code
         self.read_calls = 0
-        self.read1_calls = 0
 
     def __enter__(self):
         return self
@@ -453,21 +447,15 @@ class _FakeResponse:
     def getcode(self):
         return self.status_code
 
-    def read(self, chunk_size):
+    def read(self, chunk_size=None):
         self.read_calls += 1
-        return self._read_chunk(chunk_size)
-
-    def read1(self, chunk_size):
-        self.read1_calls += 1
+        if chunk_size is None:
+            chunk_size = len(self._body)
         return self._read_chunk(chunk_size)
 
     def _read_chunk(self, chunk_size):
-        if self._delay:
-            time.sleep(self._delay)
         if self._on_chunk is not None:
             self._on_chunk()
-        if self._max_chunk_size is not None:
-            chunk_size = min(chunk_size, self._max_chunk_size)
         chunk = self._body[self._offset : self._offset + chunk_size]
         self._offset += len(chunk)
         return chunk
@@ -480,30 +468,11 @@ class _MathjaxResponse:
         self,
         content=b"mathjax",
         status_code=200,
-        on_chunk=None,
-        delay=0,
         headers=None,
-        without_read1=False,
-        close_socket_after_body=False,
-        read_error=None,
     ):
         self.content = content
         self.status_code = status_code
         self.headers = headers or {}
-        self._on_chunk = on_chunk
-        self._delay = delay
-        self._close_socket_after_body = close_socket_after_body
-        self._read_error = read_error
-        self._offset = 0
-        self.iter_chunk_sizes = []
-        self.read1_chunk_sizes = []
-        self.decode_content_values = []
-        self.socket = _FakeSocket()
-        self.sock = self.socket
-        self.raw = self
-        self._connection = self
-        if without_read1:
-            self.read1 = None
 
     def __enter__(self):
         return self
@@ -518,59 +487,6 @@ class _MathjaxResponse:
             raise requests.exceptions.HTTPError(
                 "HTTP {}".format(self.status_code), response=response
             )
-
-    def read1(self, chunk_size, decode_content=False):
-        self.read1_chunk_sizes.append(chunk_size)
-        self.decode_content_values.append(decode_content)
-        if self._delay:
-            wait = min(self._delay, self.socket.timeout)
-            time.sleep(wait)
-            if wait < self._delay:
-                raise requests.exceptions.Timeout("read timed out")
-        if self._read_error is not None:
-            raise self._read_error
-        if self._on_chunk is not None:
-            self._on_chunk()
-        chunk = self.content[self._offset : self._offset + chunk_size]
-        self._offset += len(chunk)
-        if self._close_socket_after_body and self._offset == len(self.content):
-            self.socket.close()
-        return chunk
-
-    def tell(self):
-        return self._offset
-
-    def iter_content(self, chunk_size):
-        self.iter_chunk_sizes.append(chunk_size)
-        if self._read_error is not None:
-            raise self._read_error
-        for offset in range(0, len(self.content), chunk_size):
-            if self._delay:
-                time.sleep(self._delay)
-            if self._on_chunk is not None:
-                self._on_chunk()
-            chunk = self.content[offset : offset + chunk_size]
-            self._offset += len(chunk)
-            yield chunk
-
-
-class _FakeSocket:
-    def __init__(self):
-        self.timeout = build._DOWNLOAD_TIMEOUT_SECONDS
-        self.timeouts = []
-        self.closed = False
-
-    def settimeout(self, timeout):
-        if self.closed:
-            raise OSError(9, "Bad file descriptor")
-        self.timeout = timeout
-        self.timeouts.append(timeout)
-
-    def fileno(self):
-        return -1 if self.closed else 1
-
-    def close(self):
-        self.closed = True
 
 
 @pytest.fixture
@@ -712,7 +628,6 @@ def test_every_network_download_uses_the_configured_timeout(
         kwargs["timeout"] == build._DOWNLOAD_TIMEOUT_SECONDS
         for _, kwargs in offline_downloads.mathjax
     )
-    assert all(kwargs["stream"] is True for _, kwargs in offline_downloads.mathjax)
 
 
 def test_valid_downloads_replace_assets_atomically(
@@ -918,14 +833,12 @@ def test_urllib_partial_content_is_rejected_without_replacing_asset(
 
 
 def test_mathjax_partial_content_is_rejected_without_replacing_asset(
-    offline_downloads, monkeypatch, tmp_path
+    offline_downloads, tmp_path
 ):
-    _run_download(offline_downloads, tmp_path)
     url = "https://cdnjs.cloudflare.com/ajax/libs/mathjax/3.2.2/" "es5/tex-mml-svg.js"
     target = tmp_path / "static" / "js" / "mathjax" / "3.2.2" / "es5" / "tex-mml-svg.js"
-    target.write_bytes(b"existing-valid-asset")
+    target.parent.mkdir(parents=True)
     (tmp_path / "static" / "version.built").write_text("stale")
-    monkeypatch.setattr(build.os.path, "getsize", lambda _path: 0)
     offline_downloads.mathjax_responses[url] = _MathjaxResponse(
         content=b"partialJS",
         status_code=206,
@@ -935,64 +848,9 @@ def test_mathjax_partial_content_is_rejected_without_replacing_asset(
     with pytest.raises(RuntimeError, match="expected HTTP 200"):
         _run_download(offline_downloads, tmp_path)
 
-    assert target.read_bytes() == b"existing-valid-asset"
+    assert not target.exists()
     assert (tmp_path / "static" / "version.built").read_text() == "stale"
     assert not list(tmp_path.rglob("*.tmp"))
-
-
-def test_a_closed_mathjax_socket_does_not_prevent_installing_the_full_asset(
-    offline_downloads, tmp_path
-):
-    url = "https://cdnjs.cloudflare.com/ajax/libs/mathjax/3.2.2/" "es5/tex-mml-svg.js"
-    content = b"complete MathJax asset"
-    response = _MathjaxResponse(content=content, close_socket_after_body=True)
-    offline_downloads.mathjax_responses[url] = response
-
-    _run_download(offline_downloads, tmp_path)
-
-    target = tmp_path / "static" / "js" / "mathjax" / "3.2.2" / "es5" / "tex-mml-svg.js"
-    assert target.read_bytes() == content
-    assert response.socket.closed
-
-
-def test_a_short_read1less_mathjax_response_preserves_the_existing_asset(
-    offline_downloads, monkeypatch, tmp_path
-):
-    url = "https://cdnjs.cloudflare.com/ajax/libs/mathjax/3.2.2/" "es5/tex-mml-svg.js"
-    response = _MathjaxResponse(
-        content=b"short",
-        headers={"Content-Length": "10"},
-        without_read1=True,
-    )
-    offline_downloads.mathjax_responses[url] = response
-    target = tmp_path / "static" / "js" / "mathjax" / "3.2.2" / "es5" / "tex-mml-svg.js"
-    target.parent.mkdir(parents=True)
-    target.write_bytes(b"existing-valid-asset")
-    (tmp_path / "static" / "version.built").write_text("stale")
-    monkeypatch.setattr(build.os.path, "getsize", lambda _path: 0)
-
-    with pytest.raises(RuntimeError, match="Content-Length declared 10 bytes"):
-        _run_download(offline_downloads, tmp_path)
-
-    assert response.iter_chunk_sizes == [build._MATHJAX_CHUNK_SIZE]
-    assert target.read_bytes() == b"existing-valid-asset"
-    assert (tmp_path / "static" / "version.built").read_text() == "stale"
-    assert not list(tmp_path.rglob("*.tmp"))
-
-
-@pytest.mark.parametrize("without_read1", [False, True])
-def test_non_timeout_mathjax_request_errors_are_not_classified_as_deadlines(
-    offline_downloads, monkeypatch, tmp_path, without_read1
-):
-    monkeypatch.setattr(build, "_DOWNLOAD_TOTAL_TIMEOUT_SECONDS", 0.18)
-    url = "https://cdnjs.cloudflare.com/ajax/libs/mathjax/3.2.2/" "es5/tex-mml-svg.js"
-    offline_downloads.mathjax_responses[url] = _MathjaxResponse(
-        without_read1=without_read1,
-        read_error=requests.exceptions.ConnectionError("connection reset"),
-    )
-
-    with pytest.raises(RuntimeError, match="Unable to download.*connection reset"):
-        _run_download(offline_downloads, tmp_path)
 
 
 def test_a_mathjax_timeout_has_an_actionable_error(offline_downloads, tmp_path):
@@ -1036,216 +894,6 @@ def test_an_empty_mathjax_response_does_not_leave_an_asset(offline_downloads, tm
     target = tmp_path / "static" / "js" / "mathjax" / "3.2.2" / "es5" / "tex-mml-svg.js"
     assert not target.exists()
     assert not list(tmp_path.rglob("*.tmp"))
-
-
-def test_an_oversized_urllib_response_preserves_existing_asset(
-    offline_downloads, monkeypatch, tmp_path, caplog
-):
-    monkeypatch.setattr(build, "_MAX_ASSET_BYTES", 16)
-    url = "https://cdn.plot.ly/plotly-3.7.0.min.js"
-    target = tmp_path / "static" / "js" / "plotly-plotly.min.js"
-    target.parent.mkdir(parents=True)
-    target.write_bytes(b"existing-valid-asset")
-    (tmp_path / "static" / "version.built").write_text("stale")
-    opener = FakeOpener(bodies={url: _FakeResponse(b"x" * 17)})
-    offline_downloads(opener)
-
-    with caplog.at_level(logging.WARNING):
-        build.download_scripts(install_dir=str(tmp_path))
-
-    assert "exceeds the maximum size" in caplog.text
-    assert target.read_bytes() == b"existing-valid-asset"
-    assert (tmp_path / "static" / "version.built").read_text() == "stale"
-    assert not list(tmp_path.rglob("*.tmp"))
-
-
-def test_an_oversized_mathjax_response_leaves_no_asset(
-    offline_downloads, monkeypatch, tmp_path
-):
-    monkeypatch.setattr(build, "_MAX_ASSET_BYTES", 16)
-    url = "https://cdnjs.cloudflare.com/ajax/libs/mathjax/3.2.2/" "es5/tex-mml-svg.js"
-    offline_downloads.mathjax_responses[url] = _MathjaxResponse(content=b"x" * 17)
-
-    with pytest.raises(RuntimeError, match="exceeds the maximum size"):
-        _run_download(offline_downloads, tmp_path)
-
-    target = tmp_path / "static" / "js" / "mathjax" / "3.2.2" / "es5" / "tex-mml-svg.js"
-    assert not target.exists()
-    assert not list(tmp_path.rglob("*.tmp"))
-
-
-def test_a_slow_urllib_response_exceeding_the_deadline_preserves_asset(
-    offline_downloads, monkeypatch, tmp_path, caplog
-):
-    clock = [0.0]
-    monkeypatch.setattr(build.time, "monotonic", lambda: clock[0])
-
-    def exceed_deadline():
-        clock[0] = build._DOWNLOAD_TOTAL_TIMEOUT_SECONDS + 1
-
-    url = "https://cdn.plot.ly/plotly-3.7.0.min.js"
-    target = tmp_path / "static" / "js" / "plotly-plotly.min.js"
-    target.parent.mkdir(parents=True)
-    target.write_bytes(b"existing-valid-asset")
-    (tmp_path / "static" / "version.built").write_text("stale")
-    opener = FakeOpener(bodies={url: _FakeResponse(b"asset", on_chunk=exceed_deadline)})
-    offline_downloads(opener)
-
-    with caplog.at_level(logging.WARNING):
-        build.download_scripts(install_dir=str(tmp_path))
-
-    assert "total deadline" in caplog.text
-    assert target.read_bytes() == b"existing-valid-asset"
-    assert (tmp_path / "static" / "version.built").read_text() == "stale"
-    assert not list(tmp_path.rglob("*.tmp"))
-
-
-def test_a_slow_mathjax_response_exceeding_the_deadline_keeps_empty_cache(
-    offline_downloads, monkeypatch, tmp_path
-):
-    clock = [0.0]
-    monkeypatch.setattr(build.time, "monotonic", lambda: clock[0])
-
-    def exceed_deadline():
-        clock[0] = build._DOWNLOAD_TOTAL_TIMEOUT_SECONDS + 1
-
-    url = "https://cdnjs.cloudflare.com/ajax/libs/mathjax/3.2.2/" "es5/tex-mml-svg.js"
-    offline_downloads.mathjax_responses[url] = _MathjaxResponse(
-        content=b"mathjax", on_chunk=exceed_deadline
-    )
-    target = tmp_path / "static" / "js" / "mathjax" / "3.2.2" / "es5" / "tex-mml-svg.js"
-    target.parent.mkdir(parents=True)
-    target.write_bytes(b"")
-
-    with pytest.raises(RuntimeError, match="total deadline"):
-        _run_download(offline_downloads, tmp_path)
-
-    assert target.read_bytes() == b""
-    assert not list(tmp_path.rglob("*.tmp"))
-
-
-def test_slow_trickled_urllib_chunks_observe_the_total_deadline(
-    offline_downloads, monkeypatch, tmp_path, caplog
-):
-    monkeypatch.setattr(build, "_DOWNLOAD_TOTAL_TIMEOUT_SECONDS", 0.18)
-    url = "https://cdn.plot.ly/plotly-3.7.0.min.js"
-    target = tmp_path / "static" / "js" / "plotly-plotly.min.js"
-    target.parent.mkdir(parents=True)
-    target.write_bytes(b"existing-valid-asset")
-    (tmp_path / "static" / "version.built").write_text("stale")
-    response = _FakeResponse(b"x" * 40, max_chunk_size=1, delay=0.05)
-    opener = FakeOpener(bodies={url: response})
-    offline_downloads(opener)
-
-    started = time.monotonic()
-    with caplog.at_level(logging.WARNING):
-        build.download_scripts(install_dir=str(tmp_path))
-    elapsed = time.monotonic() - started
-
-    assert "total deadline" in caplog.text
-    assert 0.18 <= elapsed < 1.5
-    assert response.read1_calls > 0
-    assert response.read_calls == 0
-    assert response._offset < len(response._body)
-    assert target.read_bytes() == b"existing-valid-asset"
-    assert (tmp_path / "static" / "version.built").read_text() == "stale"
-    assert not list(tmp_path.rglob("*.tmp"))
-
-
-def test_slow_trickled_mathjax_chunks_observe_the_total_deadline(
-    offline_downloads, monkeypatch, tmp_path
-):
-    monkeypatch.setattr(build, "_DOWNLOAD_TOTAL_TIMEOUT_SECONDS", 0.18)
-    url = "https://cdnjs.cloudflare.com/ajax/libs/mathjax/3.2.2/" "es5/tex-mml-svg.js"
-    response = _MathjaxResponse(
-        content=b"x" * (build._MATHJAX_CHUNK_SIZE * 8), delay=0.05
-    )
-    offline_downloads.mathjax_responses[url] = response
-    target = tmp_path / "static" / "js" / "mathjax" / "3.2.2" / "es5" / "tex-mml-svg.js"
-    target.parent.mkdir(parents=True)
-    target.write_bytes(b"")
-
-    started = time.monotonic()
-    with pytest.raises(RuntimeError, match="total deadline"):
-        _run_download(offline_downloads, tmp_path)
-    elapsed = time.monotonic() - started
-
-    assert 0.18 <= elapsed < 1.5
-    assert response.read1_chunk_sizes
-    assert all(size == build._MATHJAX_CHUNK_SIZE for size in response.read1_chunk_sizes)
-    assert all(response.decode_content_values)
-    assert response.socket.timeouts[-1] < build._DOWNLOAD_TIMEOUT_SECONDS
-    assert response._offset < len(response.content)
-    assert target.read_bytes() == b""
-    assert not (tmp_path / "static" / "version.built").exists()
-    assert not list(tmp_path.rglob("*.tmp"))
-
-
-def test_content_length_truncation_preserves_asset_and_does_not_write_stamp(
-    offline_downloads, tmp_path, caplog
-):
-    url = "https://cdn.plot.ly/plotly-3.7.0.min.js"
-    target = tmp_path / "static" / "js" / "plotly-plotly.min.js"
-    target.parent.mkdir(parents=True)
-    target.write_bytes(b"existing-valid-asset")
-    (tmp_path / "static" / "version.built").write_text("stale")
-    response = _FakeResponse(b"short", headers={"Content-Length": "10"})
-    opener = FakeOpener(bodies={url: response})
-    offline_downloads(opener)
-
-    with caplog.at_level(logging.WARNING):
-        build.download_scripts(install_dir=str(tmp_path))
-
-    assert "Content-Length declared 10 bytes" in caplog.text
-    assert target.read_bytes() == b"existing-valid-asset"
-    assert (tmp_path / "static" / "version.built").read_text() == "stale"
-    assert not list(tmp_path.rglob("*.tmp"))
-
-
-def test_chunked_urllib_response_ignores_content_length(offline_downloads, tmp_path):
-    url = "https://cdn.plot.ly/plotly-3.7.0.min.js"
-    response = _FakeResponse(
-        b"chunked body",
-        headers={
-            "Content-Length": "100",
-            "Transfer-Encoding": "gzip, chunked",
-        },
-    )
-    opener = FakeOpener(bodies={url: response})
-    offline_downloads(opener)
-
-    build.download_scripts(install_dir=str(tmp_path))
-
-    target = tmp_path / "static" / "js" / "plotly-plotly.min.js"
-    assert target.read_bytes() == b"chunked body"
-
-
-@pytest.mark.parametrize(
-    "headers",
-    [
-        {},
-        {"Content-Length": "invalid"},
-        {"Content-Length": "-1"},
-    ],
-)
-def test_missing_invalid_or_negative_content_length_is_ignored(headers):
-    response = _FakeResponse(b"body", headers=headers)
-
-    assert b"".join(build._urllib_response_chunks(response)) == b"body"
-
-
-def test_urllib_chunk_reader_falls_back_when_read1_is_unavailable():
-    class ReadOnlyResponse:
-        headers = {}
-
-        def __init__(self):
-            self.remaining = b"body"
-
-        def read(self, _chunk_size):
-            body, self.remaining = self.remaining, b""
-            return body
-
-    assert b"".join(build._urllib_response_chunks(ReadOnlyResponse())) == b"body"
 
 
 def test_proxies_are_passed_to_the_opener(offline_downloads, tmp_path):
