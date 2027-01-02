@@ -130,6 +130,31 @@ class TestRestoreRunEndToEnd(unittest.TestCase):
         self.assertEqual(result["failed"], 0)
         self.assertEqual(result["errors"], [])
 
+    def test_restore_run_accepts_generated_window_id_when_recorded_win_is_none(self):
+        """When a recorded events call has win=None, _send assigns an id in place."""
+        run = RunTracker("null_win", out_dir=self.out_dir, record_data=True)
+        tvis = run.track(self.vis)
+        tvis.line(X=np.array([0]), Y=np.array([1.0]), win="placeholder", env="orig")
+        run.finish()
+
+        with open(run.events_path, "r") as f:
+            lines = [json.loads(line) for line in f if line.strip()]
+        for event in lines:
+            if event.get("type") == "plot_update":
+                for call in event["data"].get("calls", []):
+                    call["msg"]["win"] = None
+        with open(run.events_path, "w") as f:
+            for event in lines:
+                f.write(json.dumps(event) + "\n")
+
+        replayed_vis = _unconnected_visdom()
+        result = restore_run(run.path, replayed_vis, env="replay_null")
+
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(result["replayed"], 1)
+        self.assertEqual(result["failed"], 0)
+        self.assertEqual(result["errors"], [])
+
     def test_default_client_preflight_checks_are_not_recorded_as_replay_calls(self):
         """The default synchronous client probes win_exists before updates,
         but those checks are not plot mutations and cannot be replayed."""
@@ -1087,6 +1112,22 @@ class TestReplayCalls(unittest.TestCase):
                 )
                 self.assertEqual(result["replayed"], 0)
                 self.assertEqual(result["failed"], 1)
+
+    def test_replay_update_converts_integer_win_to_string_before_send(self):
+        """UpdateHandler looks up string keys; send str(win) without mutating input."""
+        original = {"endpoint": "update", "msg": {"win": 42}}
+        seen = []
+
+        def send(msg, endpoint):
+            seen.append((endpoint, msg["win"]))
+            return msg["win"] if isinstance(msg["win"], str) else "win does not exist"
+
+        result = replay_calls([original], send)
+        self.assertEqual(
+            result, {"total": 1, "replayed": 1, "failed": 0, "errors": []}
+        )
+        self.assertEqual(seen, [("update", "42")])
+        self.assertEqual(original["msg"]["win"], 42)
 
 
 class TestValidateCallsForReplay(unittest.TestCase):

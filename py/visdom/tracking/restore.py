@@ -193,9 +193,18 @@ def _replay_one(call: dict, send: Callable[[dict, str], Any]) -> Optional[str]:
     msg = call.get("msg")
     if not endpoint or not isinstance(msg, dict):
         return "skipped malformed call: {0!r}".format(call)
+    send_msg = msg
     expected = msg.get("win")
+    if (
+        endpoint == "update"
+        and isinstance(expected, int)
+        and not isinstance(expected, bool)
+    ):
+        send_msg = dict(msg, win=str(expected))
+        expected = send_msg["win"]
     try:
-        result = send(msg, endpoint)
+        result = send(send_msg, endpoint)
+        expected = send_msg.get("win")
         if result is False:
             return (
                 "{0} (win={1!r}) failed: send() returned False -- typically "
