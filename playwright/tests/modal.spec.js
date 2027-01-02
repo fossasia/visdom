@@ -691,7 +691,7 @@ test.describe('Saved view when the environment changes', () => {
   });
 
   test.afterEach(async ({ request }) => {
-    for (const eid of [alpha, beta, forked]) {
+    for (const eid of [alpha, beta, forked, `${forked}_slash_name`]) {
       await request.post('/delete_env', { data: { eid } });
     }
   });
