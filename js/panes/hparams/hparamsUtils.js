@@ -689,6 +689,7 @@ export const ColumnMultiSelect = ({
 
 const CSV_MIME = 'text/csv;charset=utf-8';
 const JSON_MIME = 'application/json';
+const MARKDOWN_MIME = 'text/markdown;charset=utf-8';
 const NEEDS_QUOTING = /[",\r\n]/;
 const FORMULA_START = /^(?:[\t\r\n]|\s*[=+\-@])/;
 const NUMERIC = /^[-+]?(\d+(?:\.\d*)?|\.\d+)([eE][-+]?\d+)?$/;
@@ -716,6 +717,77 @@ export function buildCsv(records, columns) {
     lines.push(row.map(csvCell).join(','));
   });
   return lines.join('\r\n');
+}
+
+const MARKDOWN_SYNTAX = /[\\`*_[\]<>|~$&]/g;
+const MARKDOWN_URL = /(?:(?:https?|ftp):\/\/|www\.)[^\s<>"\\]+/gi;
+const WHOLE_URL = /^(?:(?:https?|ftp):\/\/|www\.)[^\s<>"\\]+$/i;
+const BARE_URL_START = /^(?:(?:https?|ftp):\/\/|www\.)$/i;
+
+function escapeMarkdown(text) {
+  return text.replace(MARKDOWN_SYNTAX, '\\$&');
+}
+
+function count(text, char) {
+  return text.split(char).length - 1;
+}
+
+// Trim unmatched ')' and, in prose, sentence punctuation off a URL.
+function trimUrl(url, keepPunctuation) {
+  const open = count(url, '(');
+  let close = count(url, ')');
+  let end = url.length;
+  for (;;) {
+    const last = url[end - 1];
+    if (!keepPunctuation && '.,;:!?'.includes(last)) {
+      end -= 1;
+    } else if (last === ')' && close > open) {
+      end -= 1;
+      close -= 1;
+    } else {
+      return url.slice(0, end);
+    }
+  }
+}
+
+// Backslash escapes would end up in the link, so the target percent-encodes |.
+function markdownUrl(url) {
+  const href = url.replace(/\|/g, '%7C');
+  const www = /^www\./i.test(url);
+  if (!www && href === url) return '<' + url + '>';
+  return (
+    '[' + escapeMarkdown(url) + '](<' + (www ? 'http://' : '') + href + '>)'
+  );
+}
+
+function markdownCell(value) {
+  const text = formatValue(value).replace(/\r\n|\r|\n/g, ' ');
+  const wholeUrl = WHOLE_URL.test(text);
+  let out = '';
+  let last = 0;
+  for (const match of text.matchAll(MARKDOWN_URL)) {
+    const url = trimUrl(match[0], wholeUrl);
+    if (BARE_URL_START.test(url)) continue;
+    out += escapeMarkdown(text.slice(last, match.index)) + markdownUrl(url);
+    last = match.index + url.length;
+  }
+  return out + escapeMarkdown(text.slice(last));
+}
+
+export function buildMarkdown(records, columns) {
+  const cols = columns || [];
+  const header = ['run', 'env_id', 'status'].concat(
+    cols.map((col) => col.group + '.' + col.label)
+  );
+  const toLine = (cells) => '| ' + cells.map(markdownCell).join(' | ') + ' |';
+  const lines = [toLine(header), '|' + header.map(() => ' --- |').join('')];
+  (records || []).forEach((record) => {
+    const row = [runLabel(record), record.env_id, record.status].concat(
+      cols.map((col) => col.accessor(record))
+    );
+    lines.push(toLine(row));
+  });
+  return lines.join('\n') + '\n';
 }
 
 const HISTORY_BATCH_SIZE = 25;
@@ -799,6 +871,10 @@ export function downloadJson(value, filename) {
 
 export function exportCsv(records, columns, filename) {
   downloadText(buildCsv(records, columns), filename, CSV_MIME);
+}
+
+export function exportMarkdown(records, columns, filename) {
+  downloadText(buildMarkdown(records, columns), filename, MARKDOWN_MIME);
 }
 
 export function exportJson(records, keys, filename) {

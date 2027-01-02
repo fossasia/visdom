@@ -31,6 +31,7 @@ import {
   downloadText,
   exportCsv,
   exportJson,
+  exportMarkdown,
   filterRecords,
   HParamsMessage,
   loadMetricHistoryCsv,
@@ -195,6 +196,10 @@ var HParamsPane = (props) => {
       'visdom_hparams.json'
     );
   }, [exportRecords, paramKeys, metricKeys, tagKeys]);
+
+  const handleExportMarkdown = useCallback(() => {
+    exportMarkdown(exportRecords, columns, 'visdom_hparams.md');
+  }, [exportRecords, columns]);
 
   const handleExportHistory = useCallback(async () => {
     const controller = new AbortController();
@@ -442,6 +447,17 @@ var HParamsPane = (props) => {
                   title={'Download the ' + exportScope + ' runs as JSON'}
                 >
                   JSON
+                </button>
+                <button
+                  type="button"
+                  className="hparams-export-btn"
+                  onClick={handleExportMarkdown}
+                  disabled={exportRecords.length === 0}
+                  title={
+                    'Download the ' + exportScope + ' runs as a Markdown table'
+                  }
+                >
+                  Markdown
                 </button>
                 <button
                   type="button"

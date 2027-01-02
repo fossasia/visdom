@@ -393,6 +393,7 @@
 
 .hparams-viewtabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 2px;
   padding: 4px 10px 0;
   background-color: #fff;
@@ -658,8 +659,11 @@
   flex-direction: row;
 }
 
+/* Wrap the tools onto their own rows so narrow panes do not clip them. */
 .hparams-viewtools {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   align-items: center;
   gap: 6px;
   margin-left: auto;
@@ -668,6 +672,7 @@
 
 .hparams-viewtools .hparams-filter {
   flex: 0 1 160px;
+  width: 160px;
   padding: 2px 8px;
 }
 

@@ -7,6 +7,7 @@
  *
  */
 
+const fs = require('fs');
 const { test, expect } = require('@playwright/test');
 
 const RUNS = [
@@ -71,5 +72,110 @@ test.describe('HParams Pane', () => {
 
     await page.getByLabel('Search runs').fill('adam');
     await expect(shown).toHaveText('showing 2 of 5 runs');
+  });
+});
+
+const LINK = 'https://example.com/model_v1?tags=a|b&q=ready?';
+const NOTE_LINK = 'see (www.example.com/*v1*).';
+
+test.describe('HParams Pane export', () => {
+  let eid;
+  let envs;
+
+  test.beforeEach(async ({ page, request }) => {
+    eid = 'hparams-md-' + Date.now();
+    envs = [`${eid}-a`, `${eid}-b`];
+    const post = async (route, data) => {
+      const response = await request.post(route, { data });
+      expect(response.ok()).toBeTruthy();
+    };
+    await post('/experiments/log', {
+      eid: envs[0],
+      name: 'run_a',
+      params: {
+        lr: 0.001,
+        note: 'a|b',
+        link: LINK,
+      },
+    });
+    await post('/experiments/log', {
+      eid: envs[0],
+      action: 'metrics',
+      metrics: { acc: 0.98765 },
+    });
+    await post('/experiments/log', {
+      eid: envs[1],
+      params: { lr: 0.0123456, note: '*bold*\nline', link: NOTE_LINK },
+    });
+    await post('/experiments/hparams', { eid, env_ids: envs });
+    await page.goto(`/env/${eid}`);
+    await expect(page.locator('.content-hparams')).toBeVisible();
+  });
+
+  test.afterEach(async ({ request }) => {
+    for (const env of [eid, ...envs]) {
+      await request.post('/delete_env', { data: { eid: env } });
+    }
+  });
+
+  test('Markdown export escapes cells but keeps URLs intact', async ({
+    page,
+  }) => {
+    const downloadPromise = page.waitForEvent('download');
+    await page.getByRole('button', { name: 'Markdown' }).click();
+    const download = await downloadPromise;
+
+    expect(download.suggestedFilename()).toBe('visdom_hparams.md');
+    const md = fs.readFileSync(await download.path(), 'utf8');
+    const header = [
+      'run',
+      'env\\_id',
+      'status',
+      'param.link',
+      'param.lr',
+      'param.note',
+      'metric.acc',
+    ];
+    const rows = [
+      header,
+      header.map(() => '---'),
+      [
+        'run\\_a',
+        envs[0],
+        'running',
+        '[https://example.com/model\\_v1?tags=a\\|b\\&q=ready?]' +
+          '(<https://example.com/model_v1?tags=a%7Cb&q=ready?>)',
+        '0.001',
+        'a\\|b',
+        '0.9877',
+      ],
+      [
+        envs[1],
+        envs[1],
+        'running',
+        'see ([www.example.com/\\*v1\\*](<http://www.example.com/*v1*>)).',
+        '0.01235',
+        '\\*bold\\* line',
+        '—',
+      ],
+    ];
+    expect(md).toBe(
+      rows.map((cells) => '| ' + cells.join(' | ') + ' |\n').join('')
+    );
+  });
+
+  test('export buttons stay inside a narrow pane', async ({ page }) => {
+    await page.setViewportSize({ width: 600, height: 700 });
+    await page.reload();
+    await expect(page.locator('.content-hparams')).toBeVisible();
+    const pane = await page.locator('.window-hparams').boundingBox();
+    for (const name of ['CSV', 'JSON', 'Markdown']) {
+      const button = await page
+        .locator('.hparams-export')
+        .getByRole('button', { name, exact: true })
+        .boundingBox();
+      expect(button.x).toBeGreaterThanOrEqual(pane.x);
+      expect(button.x + button.width).toBeLessThanOrEqual(pane.x + pane.width);
+    }
   });
 });
