@@ -892,8 +892,8 @@ class TestValidateDelay(unittest.TestCase):
             validate_delay(float("nan"))
 
     def test_overflowing_int_raises(self):
-        for value in (10**400, -(10**400)):
-            with self.subTest(value=value):
+        for value in (10**400, -(10**400), 10**5000, -(10**5000)):
+            with self.subTest(value_bit_length=value.bit_length()):
                 with self.assertRaisesRegex(ValueError, "finite number of seconds"):
                     validate_delay(value)
 
