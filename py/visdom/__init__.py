@@ -6060,7 +6060,18 @@ class Visdom(object):
             minx, maxx = finite_range
         else:
             minx, maxx = 0.0, 1.0
-        bins, edges = np.histogram(X, bins=opts["numbins"], range=(minx, maxx))
+        try:
+            bins, edges = np.histogram(X, bins=opts["numbins"], range=(minx, maxx))
+        except ValueError:
+            # numpy cannot split a float16 or float32 range into the requested
+            # number of bins when the values are closely spaced. Retry in
+            # float64 rather than failing the plot; inputs that already bin in
+            # their own dtype keep exactly the counts they had.
+            if not (np.issubdtype(X.dtype, np.floating) and X.dtype.itemsize < 8):
+                raise
+            bins, edges = np.histogram(
+                X.astype(np.float64), bins=opts["numbins"], range=(minx, maxx)
+            )
         edges = edges.astype(np.float64)
         centers = edges[:-1] + np.diff(edges) / 2
 
