@@ -46,6 +46,14 @@ const smoothingCopy = (trace) => {
   return copy;
 };
 
+// The trace with a lower opacity. It is not a copy, because what Plotly writes
+// to it, like a line hidden in the legend, has to reach the trace.
+const fadedTrace = (trace) =>
+  new Proxy(trace, {
+    get: (target, key) =>
+      key === 'opacity' ? 0.35 * target.opacity : target[key],
+  });
+
 // A 2D mesh is drawn with lines too, but it is a shape, not a series to smooth.
 const isLinePlot = (trace) =>
   trace['type'] == 'scatter' &&
@@ -598,7 +606,11 @@ var PlotPane = (props) => {
 
     // add smoothed line plots for existing line plots
     var smooth_data = [];
+    content.data.filter(isLinePlot).forEach((d) => {
+      d.opacity = d.opacity ?? 1.0;
+    });
     if (smoothWidgetActive) {
+      const faded = new Map();
       smooth_data = data.filter(isLinePlot).map((d) => {
         var smooth_d = smoothingCopy(d);
         var windowSize = 2 * smoothvalue + 1;
@@ -610,7 +622,8 @@ var PlotPane = (props) => {
 
         // turn off smoothing for smoothvalue of 3 or too small arrays
         if (windowSize < 5 || drawn.length <= 5) {
-          d.opacity = 1.0;
+          // it is the same line, a second one would make a faded line darker
+          smooth_d.opacity = 0;
 
           return smooth_d;
         }
@@ -635,8 +648,7 @@ var PlotPane = (props) => {
         });
 
         // adapt color & transparency
-        d.opacity = 0.35;
-        smooth_d.opacity = 1.0;
+        faded.set(d, fadedTrace(d));
         if (smooth_d.marker?.line) smooth_d.marker.line.color = 0;
 
         return smooth_d;
@@ -645,14 +657,11 @@ var PlotPane = (props) => {
       // pad data in case we have some smoothed lines
       // (lets plotly use the same colors if no colors are given by the user)
       if (smooth_data.length > 0) {
-        data = Array.from(data);
+        data = data.map((d) => faded.get(d) || d);
         let num_to_fill = 10 - (data.length % 10);
         for (let i = 0; i < num_to_fill; i++) data.push({});
       }
-    } else
-      content.data.filter(isLinePlot).map((d) => {
-        d.opacity = 1.0;
-      });
+    }
 
     // required for Plotly.react to register the update
     const layout = content.layout || (content.layout = {});
