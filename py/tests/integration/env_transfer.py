@@ -149,6 +149,42 @@ class TestUploadEnvNaming(UploadTestCase):
         self.assertNotEqual(first["eid"], second["eid"])
         self.assertEqual(self.get_win_data("w1", eid=first["eid"])["content"], "first")
 
+    def test_python_client_upload_env_restores_from_path_and_dict(self):
+        import tempfile
+        import visdom
+
+        client = visdom.Visdom(
+            server="http://127.0.0.1",
+            port=self.get_http_port(),
+            use_incoming_socket=False,
+            raise_exceptions=True,
+        )
+        try:
+            payload = self.exported_env("from_client")
+            with tempfile.NamedTemporaryFile(
+                mode="w", suffix="_backup.json", delete=False
+            ) as tmp:
+                json.dump(payload, tmp)
+                tmp_path = tmp.name
+            try:
+                res_path = client.upload_env(tmp_path)
+            finally:
+                os.unlink(tmp_path)
+
+            self.assertTrue(res_path["success"])
+            self.assertEqual(
+                self.get_win_data("w1", eid=res_path["eid"])["content"], "from_client"
+            )
+
+            res_dict = client.upload_env(payload, filename="dict_backup.json")
+            self.assertTrue(res_dict["success"])
+            self.assertTrue(res_dict["eid"].startswith("uploaded_dict_backup_"))
+            self.assertEqual(
+                self.get_win_data("w1", eid=res_dict["eid"])["content"], "from_client"
+            )
+        finally:
+            client.close_session()
+
 
 class TestUploadEnvRejections(UploadTestCase):
     def test_a_request_with_no_file_part_is_rejected(self):
