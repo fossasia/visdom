@@ -83,8 +83,10 @@ class AsyncClientTestCase(VisdomHTTPTestCase):
 class TestAsyncVisdomAgainstServer(AsyncClientTestCase):
     @gen_test
     async def test_create_registers_the_env(self):
-        await self.connect(env="demo")
+        client = await self.connect(env="demo")
         assert "demo" in self._app.state
+        assert client.client._env_registered is True
+        assert client.client._last_post_status == 200
 
     @gen_test
     async def test_text_creates_a_window_on_the_server(self):
@@ -261,4 +263,14 @@ class TestAsyncVisdomAgainstReadonlyServer(AsyncClientTestCase):
         client = await self.connect()
         result = await client.text("hello", win="w1")
         assert "read" in result.lower()
+        assert client.client._last_post_status == 403
         assert "w1" not in self._app.state.get("main", {}).get("jsons", {})
+
+    @gen_test
+    async def test_rejected_new_env_leaves_env_registered_false(self):
+        """Creating a new env against a readonly server returns 403, so
+        ``_env_registered`` must be False, matching the synchronous client."""
+        client = await self.connect(env="readonly_new")
+        assert client.client._env_registered is False
+        assert client.client._last_post_status == 403
+        assert "readonly_new" not in self._app.state

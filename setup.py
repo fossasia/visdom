@@ -81,8 +81,11 @@ setup(
     # Nothing in visdom imports IPython: the %visdom magic is registered
     # against the shell IPython hands it. This extra is for installing a
     # notebook alongside visdom in one command.
-    extras_require={"notebook": ["ipython"]},
+    extras_require={"notebook": ["ipython"], "mcp": ["mcp>=1.22,<2"]},
     entry_points={
-        "console_scripts": ["visdom=visdom.server.run_server:download_scripts_and_run"]
+        "console_scripts": [
+            "visdom=visdom.server.run_server:download_scripts_and_run",
+            "visdom-mcp=visdom.mcp.server:main",
+        ]
     },
 )

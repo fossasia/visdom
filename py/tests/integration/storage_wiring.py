@@ -183,10 +183,10 @@ MALFORMED_FILES = pytest.mark.parametrize(
     [
         '{"jsons": [], "reload": {}}',
         '{"jsons": {"w1": "not a pane"}, "reload": {}}',
-        "{",
     ],
-    ids=["jsons_is_a_list", "a_pane_is_a_string", "unparseable"],
+    ids=["jsons_is_a_list", "a_pane_is_a_string"],
 )
+# A file that does not parse is set aside instead: see corrupt_env_files.py.
 
 
 @MALFORMED_FILES
@@ -1656,6 +1656,61 @@ def test_serving_an_env_deleted_mid_read_does_not_relist_it(
 
     assert "expt" not in handler.state
     assert spy_store.list_envs() == []
+
+
+def test_warming_a_cold_env_deleted_mid_read_does_not_raise_or_relist_it(
+    spy_store, env_path
+):
+    """A cold LazyEnvData deleted mid-read is not primed with the empty read.
+
+    Without checking that ``handler.state[eid]`` still holds the same object,
+    ``warm_env`` calls ``prime({})`` on the deleted entry and raises
+    ``ValueError``, which ``EnvHandler.post`` reports as invalid JSON.
+    """
+    spy_store.save_env("expt", env_payload("w1"))
+    cold = LazyEnvData(spy_store, "expt")
+    handler = FakeHandler(state={"expt": cold}, storage=spy_store, env_path=env_path)
+    sub = handler.add_sub(eid="expt")
+
+    async def main():
+        with read_held_open(spy_store, "expt") as (reading, finish):
+            serving = asyncio.ensure_future(serve_env(handler, "expt", sub))
+            await asyncio.to_thread(reading.wait, 10)
+            removal = DeleteEnvHandler.wrap_func(handler, {"eid": "expt"})
+            if removal is not None:
+                await removal
+            finish.set()
+            await serving
+
+    asyncio.run(main())
+
+    assert not cold.is_loaded
+    assert "expt" not in handler.state
+    assert spy_store.list_envs() == []
+
+
+def test_warming_a_cold_env_replaced_mid_read_leaves_the_replacement(
+    spy_store, env_path, storage_worker
+):
+    """A cold LazyEnvData replaced mid-read is left unprimed."""
+    spy_store.save_env("expt", env_payload("w1"))
+    cold = LazyEnvData(spy_store, "expt")
+    replacement = env_payload("w2")
+    handler = FakeHandler(state={"expt": cold}, storage=spy_store, env_path=env_path)
+    handler.storage_executor = storage_worker
+
+    async def main():
+        with read_held_open(spy_store, "expt") as (reading, finish):
+            warming = asyncio.ensure_future(warm_env(handler, "expt"))
+            await asyncio.to_thread(reading.wait, 10)
+            handler.state["expt"] = replacement
+            finish.set()
+            await warming
+
+    asyncio.run(main())
+
+    assert not cold.is_loaded
+    assert handler.state["expt"] is replacement
 
 
 def test_a_warmed_send_does_not_read_the_env_again(spy_store, env_path):

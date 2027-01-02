@@ -14,7 +14,9 @@ payload, and on ``offline_client`` where only the input validation is under
 test. Neither opens a socket or reaches a server.
 """
 
+import datetime
 import json
+from fractions import Fraction
 import math
 import subprocess
 import sys
@@ -24,6 +26,7 @@ import numpy as np
 import pytest
 from testutils import recording_array
 import visdom
+from visdom.utils.shared_utils import NanSafeEncoder
 
 pytestmark = pytest.mark.unit
 
@@ -745,6 +748,17 @@ def test_heatmap_nan_values_pass_through(capture_send):
     assert np.isnan(z[1][0])
 
 
+def test_heatmap_nancolor_covers_masked_cells(capture_send):
+    X = np.ma.array([[1.0, 99.0], [3.0, 4.0]], mask=[[False, True], [False, False]])
+
+    sent = capture_send(lambda v: v.heatmap(X, opts={"nancolor": "gray"}))
+
+    background, data = sent["payload"]["data"]
+    assert background["colorscale"] == [[0, "gray"], [1, "gray"]]
+    assert background["z"] == [[0.0, 0.0], [0.0, 0.0]]
+    assert data["z"] == [[1.0, None], [3.0, 4.0]]
+
+
 # ----------------------------------------------------------------------- bar ----
 
 
@@ -884,6 +898,165 @@ def test_bar_stacked_sets_barmode(capture_send):
     X = np.array([[1.0, 2.0], [3.0, 4.0]])
     sent = capture_send(lambda v: v.bar(X, opts={"stacked": True}))
     assert sent["payload"]["layout"]["barmode"] == "stack"
+
+
+@pytest.mark.parametrize(
+    "positions, expected",
+    [
+        *[
+            (
+                np.array(["2026-01-01", "2026-01-02"], dtype=f"datetime64[{unit}]"),
+                [f"2026-01-01{suffix}", f"2026-01-02{suffix}"],
+            )
+            for unit, suffix in zip(
+                ["D", "s", "ms", "ns"],
+                ["", "T00:00:00", "T00:00:00.000", "T00:00:00.000000000"],
+            )
+        ],
+        *[
+            pytest.param(
+                np.array(
+                    [-(2**63 - 1), -1, 0, 1, 2**63 - 1], dtype=f"timedelta64[{unit}]"
+                ),
+                [
+                    float(Fraction(count) * Fraction(seconds))
+                    for count in [-(2**63 - 1), -1, 0, 1, 2**63 - 1]
+                ],
+                id=f"duration-{unit}",
+            )
+            for unit, seconds in [
+                ("W", "604800"),
+                ("D", "86400"),
+                ("h", "3600"),
+                ("m", "60"),
+                ("s", "1"),
+                ("ms", ".001"),
+                ("us", ".000001"),
+                ("ns", ".000000001"),
+                ("ps", ".000000000001"),
+                ("fs", ".000000000000001"),
+                ("as", ".000000000000000001"),
+                ("3h", "10800"),
+                ("2ms", ".002"),
+            ]
+        ],
+        (
+            np.array(
+                [datetime.timedelta(milliseconds=n) for n in [-1500, 250, 0]],
+                dtype=object,
+            ),
+            [-1.5, 0.25, 0.0],
+        ),
+        *[
+            (
+                np.ma.array(
+                    ["NaT", 1], dtype=f"timedelta64[{unit}]", mask=[False, True]
+                ),
+                [None, None],
+            )
+            for unit in ["M", "Y"]
+        ],
+        *[
+            (np.ma.array([1, 2], dtype=f"timedelta64[{unit}]", mask=True), [None, None])
+            for unit in ["M", "Y"]
+        ],
+        (np.array([1, 2, "NaT"], dtype="timedelta64"), [1, 2, None]),
+        (np.ma.array([1, 2], dtype="timedelta64", mask=[0, 1]), [1, None]),
+        (np.ma.array([1, 2], dtype="timedelta64", mask=True), [None, None]),
+        (np.array([10, 20, 50], dtype="timedelta64[s]"), [10.0, 20.0, 50.0]),
+        (np.array([1, 2], dtype="timedelta64[h]"), [3600.0, 7200.0]),
+        (np.array([60, 120], dtype="timedelta64[m]"), [3600.0, 7200.0]),
+        (np.array([-1500, 250], dtype="timedelta64[ms]"), [-1.5, 0.25]),
+        *[
+            (np.ma.array([10, 20], dtype="timedelta64[s]", mask=mask), expected)
+            for mask, expected in [
+                ([False, True], [10.0, None]),
+                (False, [10.0, 20.0]),
+                (True, [None, None]),
+            ]
+        ],
+        (
+            np.array([np.timedelta64(1500, "ms"), np.timedelta64("NaT")], dtype=object),
+            [1.5, None],
+        ),
+        (
+            np.array(["2026", "2027"], dtype="datetime64[Y]"),
+            ["2026-01-01", "2027-01-01"],
+        ),
+        (np.array(["2026-01-01", "NaT"], dtype="datetime64[D]"), ["2026-01-01", None]),
+        (np.array([10, "NaT"], dtype="timedelta64[s]"), [10.0, None]),
+        (np.array(["NaT", "ok"]), ["NaT", "ok"]),
+        (
+            np.array(
+                [np.datetime64("NaT", "D"), np.datetime64("2026", "Y"), "NaT"],
+                dtype=object,
+            ),
+            [None, "2026-01-01", "NaT"],
+        ),
+        (np.array([b"a", b"b"]), ["a", "b"]),
+        (np.array([10, 20], dtype=np.int64), [10, 20]),
+        (np.array([1.5, 2.5], dtype=np.float64), [1.5, 2.5]),
+    ],
+)
+@pytest.mark.parametrize("as_object", [False, True])
+@pytest.mark.parametrize("stacked", [False, True])
+def test_bar_y_serializes_positions_as_json_safe(
+    capture_send, positions, expected, as_object, stacked
+):
+    if as_object:
+        positions = np.ma.array(list(positions.flat), dtype=object)
+    original = positions.copy()
+    heights = np.ma.array(np.ones((len(positions), 2)), mask=False)
+    heights[0, 1] = np.ma.masked
+    original_heights = heights.copy()
+    sent = capture_send(
+        lambda v: v.bar(
+            heights, Y=positions, opts={"legend": ["A", "B"], "stacked": stacked}
+        )
+    )
+    # Byte comparisons also handle NaT and inspect masked backing values.
+    for value, before in [(positions, original), (heights, original_heights)]:
+        assert np.ma.getdata(value).tobytes() == np.ma.getdata(before).tobytes()
+        np.testing.assert_array_equal(
+            np.ma.getmaskarray(value), np.ma.getmaskarray(before)
+        )
+    assert sent["payload"]["opts"]["stacked"] is stacked
+    assert [trace["name"] for trace in sent["payload"]["data"]] == ["A", "B"]
+    assert sent["payload"]["data"][1]["y"] == [None] + [1.0] * (len(positions) - 1)
+    assert all(trace["x"] == expected for trace in sent["payload"]["data"])
+    actual = sent["payload"]["data"][0]["x"]
+    assert actual == expected
+    assert [type(v) for v in actual] == [type(v) for v in expected]
+    encoded = json.loads(json.dumps(sent["payload"], cls=NanSafeEncoder))
+    assert encoded["data"][0]["x"] == expected
+    assert [type(v) for v in encoded["data"][0]["x"]] == [type(v) for v in expected]
+
+
+@pytest.mark.parametrize("unit", ["M", "Y", "3M", "2Y"])
+@pytest.mark.parametrize("mask", [False, [True, False]])
+@pytest.mark.parametrize("as_object", [False, True])
+def test_bar_calendar_durations_require_explicit_conversion(
+    offline_client, unit, mask, as_object
+):
+    positions = np.ma.array([1, 2], dtype=f"timedelta64[{unit}]", mask=mask)
+    if as_object:
+        positions = np.ma.array(list(positions.flat), dtype=object)
+    with pytest.raises(ValueError, match="calendar-dependent"):
+        offline_client.bar(np.ones(2), Y=positions)
+
+
+@pytest.mark.parametrize(
+    "dtype", ["datetime64[ns]", "timedelta64[s]", "timedelta64[M]"]
+)
+def test_bar_explicit_rownames_override_temporal_y(capture_send, dtype):
+    """Explicit opts.rownames take precedence over Y."""
+    Y = np.array([1, 2], dtype=dtype)
+    sent = capture_send(
+        lambda v: v.bar(np.array([1.0, 2.0]), Y=Y, opts={"rownames": ["r1", "r2"]})
+    )
+    assert sent["payload"]["data"][0]["x"] == ["r1", "r2"]
+    encoded = json.loads(json.dumps(sent["payload"], cls=NanSafeEncoder))
+    assert encoded["data"][0]["x"] == ["r1", "r2"]
 
 
 # ----------------------------------------------------------------- histogram ----
@@ -1330,6 +1503,61 @@ def test_surf_object_array_renders(capture_send, X, z):
     assert sent["payload"]["data"][0]["z"] == z
     assert sent["payload"]["data"][0]["cmin"] == 1.0
     assert sent["payload"]["data"][0]["cmax"] == 4.0
+
+
+def test_surf_ignores_infinities_in_auto_bounds(capture_send):
+    """Infinite values do not replace finite color bounds in surf()."""
+    X = np.array([[1.0, np.inf], [-np.inf, 3.0]])
+    sent = capture_send(lambda v: v.surf(X))
+    assert sent["payload"]["data"][0]["cmin"] == 1.0
+    assert sent["payload"]["data"][0]["cmax"] == 3.0
+
+
+def test_contour_ignores_infinities_in_missing_bound(capture_send):
+    """A missing contour bound filled from data ignores infinite entries."""
+    X = np.array([[1.0, np.inf], [2.0, 3.0]])
+    sent = capture_send(lambda v: v.contour(X, opts={"xmin": 0.0}))
+    assert sent["payload"]["data"][0]["zmin"] == 0.0
+    assert sent["payload"]["data"][0]["zmax"] == 3.0
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize(
+    "X",
+    [
+        np.full((2, 2), np.nan),
+        np.full((2, 2), np.inf),
+        np.array([[np.inf, -np.inf], [np.nan, np.inf]]),
+    ],
+    ids=["all-nan", "all-inf", "mixed-nonfinite"],
+)
+@pytest.mark.parametrize("method, opts", [("surf", {}), ("contour", {"xmin": 0.0})])
+def test_surface_all_nonfinite_input_has_no_warning(capture_send, X, method, opts):
+    """Unmasked matrices with no finite values fall back to NaN without warning."""
+    sent = capture_send(lambda v: getattr(v, method)(X, opts=opts))
+    trace = sent["payload"]["data"][0]
+    upper_key = "cmax" if method == "surf" else "zmax"
+    assert np.isnan(trace[upper_key])
+    if method == "surf":
+        assert np.isnan(trace["cmin"])
+    else:
+        assert trace["zmin"] == 0.0
+
+
+def test_surf_masked_and_object_arrays_ignore_infinities(capture_send):
+    """Masked and object-dtype matrices also compute finite bounds."""
+    masked = np.ma.array(
+        [[1.0, np.inf], [999.0, 3.0]],
+        mask=[[False, False], [True, False]],
+    )
+    sent_masked = capture_send(lambda v: v.surf(masked))
+    assert sent_masked["payload"]["data"][0]["cmin"] == 1.0
+    assert sent_masked["payload"]["data"][0]["cmax"] == 3.0
+
+    obj = np.array([[1.0, np.inf], [np.nan, 3.0]], dtype=object)
+    sent_obj = capture_send(lambda v: v.surf(obj))
+    assert sent_obj["payload"]["data"][0]["cmin"] == 1.0
+    assert sent_obj["payload"]["data"][0]["cmax"] == 3.0
 
 
 # ---------------------------------------------------------------------- mesh ----
@@ -1874,6 +2102,42 @@ def test_dual_axis_lines_skips_conversion_of_masked_sample(capture_send):
     )
 
     assert sent["payload"]["data"][0]["y"] == [1.0, None, 3.0]
+
+
+@pytest.mark.parametrize(
+    "values, expected, xtype",
+    [
+        ([1.0, 999.0, 3.0], [1.0, None, 3.0], None),
+        (["a", "hidden", "c"], ["a", None, "c"], "category"),
+        (
+            np.array(["2024-01-01", "1999-01-01", "2024-01-03"], dtype="M8[D]"),
+            ["2024-01-01", None, "2024-01-03"],
+            "date",
+        ),
+        (np.array([1, "hidden", 3], dtype=object), [1.0, None, 3.0], None),
+    ],
+)
+@pytest.mark.parametrize("shape", [(3,), (3, 1)])
+def test_dual_axis_lines_leaves_a_gap_for_masked_x(
+    capture_send, shape, values, expected, xtype
+):
+    X = np.ma.array(values, mask=[False, True, False]).reshape(shape)
+    Y = np.arange(3).reshape(shape)
+
+    sent = capture_send(lambda v: v.dual_axis_lines(X=X, Y1=Y, Y2=Y))
+
+    first, second = sent["payload"]["data"]
+    assert first["x"] == second["x"] == expected
+    assert first["y"] == second["y"] == [0.0, 1.0, 2.0]
+    assert sent["payload"]["layout"].get("xaxis", {}).get("type") == xtype
+
+
+def test_dual_axis_lines_accepts_a_fully_masked_x(capture_send):
+    X = np.ma.masked_all(3)
+
+    sent = capture_send(lambda v: v.dual_axis_lines(X=X, Y1=[1, 2, 3], Y2=[4, 5, 6]))
+
+    assert sent["payload"]["data"][0]["x"] == [None, None, None]
 
 
 def test_confusion_matrix_puts_numeric_labels_on_category_axes(capture_send):
