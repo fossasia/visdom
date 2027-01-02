@@ -472,6 +472,7 @@ const App = () => {
   };
 
   const onWindowMessage = ({ cmd, update }) => {
+    if (selection.envIDs.length === 0) return;
     if (
       selection.envIDs.length === 1 &&
       cmd.eid !== undefined &&
@@ -729,32 +730,27 @@ const App = () => {
         storedLayout || getLayoutItem(storeData.layout, paneID) || null;
     });
 
-    sendEnvSave(env, selection.envIDs[0], payload);
-
-    let newEnvList = storeMeta.envList;
-    if (newEnvList.indexOf(env) === -1) {
-      newEnvList.push(env);
-    }
-    let layoutLists = storeMeta.layoutLists;
-
-    for (var envIdx in newEnvList) {
-      if (!layoutLists.has(newEnvList[envIdx])) {
-        layoutLists.set(
-          newEnvList[envIdx],
-          new Map([[DEFAULT_LAYOUT, new Map()]])
-        );
-      }
-    }
-    setStoreMeta((prev) => ({
-      ...prev,
-      envList: newEnvList,
-      layoutLists: layoutLists,
-    }));
-    setSelection((prev) => ({
-      ...prev,
-      envIDs: [env],
-      layoutID: env !== prev.envIDs[0] ? DEFAULT_LAYOUT : prev.layoutID,
-    }));
+    dropPendingPanes();
+    sendEnvSave(env, selection.envIDs[0], payload, () => {
+      dropPendingPanes();
+      setStoreMeta((prev) => {
+        const envList = prev.envList.includes(env)
+          ? prev.envList
+          : [...prev.envList, env];
+        const layoutLists = new Map(prev.layoutLists);
+        for (const eid of envList) {
+          if (!layoutLists.has(eid)) {
+            layoutLists.set(eid, new Map([[DEFAULT_LAYOUT, new Map()]]));
+          }
+        }
+        return { ...prev, envList, layoutLists };
+      });
+      setSelection((prev) => ({
+        ...prev,
+        envIDs: [env],
+        layoutID: env !== prev.envIDs[0] ? DEFAULT_LAYOUT : prev.layoutID,
+      }));
+    });
   };
 
   const focusPane = (paneID, callback) => {

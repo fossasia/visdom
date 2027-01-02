@@ -27,7 +27,10 @@ export default class EnvRequests {
     )
       return;
 
-    if (!live) this.desired = target;
+    if (!live) {
+      this.cancelDeferredAction();
+      this.desired = target;
+    }
     // A live invalidation cannot delay a pending explicit navigation.
     if (!live || !this.pending) {
       this.pending = { target: this.desired, live };
@@ -154,14 +157,36 @@ export default class EnvRequests {
       }
     } finally {
       this.active = null;
+      active.afterSnapshot?.(true);
       this.schedule();
     }
   }
 
-  reset() {
+  invalidate() {
     clearTimeout(this.timer);
+    this.desired = this.pending = this.timer = null;
+    this.cancelDeferredAction();
+  }
+
+  cancelDeferredAction() {
+    if (!this.active?.afterSnapshot) return;
+    const callback = this.active.afterSnapshot;
+    this.active.afterSnapshot = null;
+    callback(false);
+  }
+
+  afterSnapshot(callback) {
+    if (this.active) {
+      this.active.afterSnapshot = callback;
+    } else {
+      callback(true);
+    }
+  }
+
+  reset() {
     clearTimeout(this.active?.timeout);
-    this.desired = this.active = this.pending = this.timer = null;
+    this.active = null;
+    this.invalidate();
     this.lastStart = -Infinity;
   }
 }

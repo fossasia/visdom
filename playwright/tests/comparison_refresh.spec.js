@@ -419,3 +419,128 @@ test('unrelated panes cannot keep a stalled snapshot alive', () => {
     mock.timers.reset();
   }
 });
+
+test('invalidation cancels a refresh waiting for cadence', () => {
+  const { mock } = require('node:test');
+  const EnvRequests = require('../../js/api/EnvRequests').default;
+  const scheduler = new EnvRequests();
+  const send = mock.fn();
+  const target = { key: 'compare', compare: true, send };
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  try {
+    scheduler.request(target, false);
+    send.mock.calls[0].arguments[0](true);
+    scheduler.receiveLayout(() => {});
+    scheduler.request(target, true);
+    expect(scheduler.timer).not.toBeNull();
+    scheduler.invalidate();
+    mock.timers.tick(250);
+    expect(send.mock.callCount()).toBe(1);
+    expect(scheduler.desired).toBeNull();
+  } finally {
+    scheduler.reset();
+    mock.timers.reset();
+  }
+});
+
+test('clearing a selection discards the snapshot but retains its boundary', () => {
+  const EnvRequests = require('../../js/api/EnvRequests').default;
+  const scheduler = new EnvRequests();
+  const calls = [];
+  const target = {
+    key: 'compare',
+    compare: true,
+    send: (done) => calls.push(done),
+  };
+  try {
+    scheduler.request(target, false);
+    scheduler.request(target, true);
+    scheduler.receivePane({ id: 'previous', has_compare: true });
+    let applied = false;
+    scheduler.receiveLayout(() => {
+      applied = true;
+    });
+    scheduler.invalidate();
+    expect(scheduler.obsolete).toBe(true);
+    expect(scheduler.pending).toBeNull();
+    scheduler.request({ key: 'next', send: (done) => calls.push(done) }, false);
+    expect(calls).toHaveLength(1);
+    calls[0](true);
+    expect(applied).toBe(false);
+    expect(calls).toHaveLength(2);
+  } finally {
+    scheduler.reset();
+  }
+});
+
+test('fork waits for an older comparison before switching its subscription', async ({
+  page,
+  request,
+}) => {
+  const { first, path, write, plot } = await comparison({ page, request });
+  const fork = first + '-fork';
+  const held = await holdFirstRefresh(page, path);
+  const forkQuery = [];
+  await page.route(
+    (url) => url.pathname === '/env/' + fork,
+    (route) => {
+      if (route.request().method() === 'POST') forkQuery.push(route.request());
+      return route.continue();
+    }
+  );
+  try {
+    await write(first, 3);
+    await expect.poll(held.count).toBe(1);
+    await write(first, 4);
+    await expect
+      .poll(() => page.evaluate(() => window.lastSourceSample))
+      .toBe(4);
+
+    await page.getByTitle('Manage Environments').click();
+    const dialog = page.getByRole('dialog', { name: 'Manage Environments' });
+    await dialog.getByLabel('Environment name').fill(fork);
+    await dialog.getByRole('button', { name: 'Fork', exact: true }).click();
+    const environments = page.getByRole('group', { name: 'Environment:' });
+    await expect(environments.locator('[title="' + fork + '"]')).toHaveCount(0);
+    const before = await request.get('/env/' + fork);
+    expect(before.status()).toBe(404);
+    held.release();
+    await expect(environments.locator('[title="' + fork + '"]')).toHaveCount(1);
+    await expect
+      .poll(async () => (await request.get('/env/' + fork)).status())
+      .toBe(200);
+    await write(fork, 5);
+    await expect
+      .poll(() => plot.first().evaluate((graph) => graph.data[0].y.at(-1)))
+      .toBe(5);
+    expect(held.count()).toBe(1);
+    expect(forkQuery).toHaveLength(0);
+  } finally {
+    held.release();
+  }
+});
+
+test('a newer selection supersedes a save waiting for the snapshot', () => {
+  const EnvRequests = require('../../js/api/EnvRequests').default;
+  const scheduler = new EnvRequests();
+  const sent = [];
+  const save = [];
+  try {
+    scheduler.request({ key: 'old', send: (done) => sent.push(done) }, false);
+    scheduler.invalidate();
+    scheduler.afterSnapshot((ready) => save.push(ready));
+    expect(save).toHaveLength(0);
+    scheduler.request(
+      { key: 'latest', send: (done) => sent.push(done) },
+      false
+    );
+    expect(save).toEqual([false]);
+    expect(sent).toHaveLength(1);
+    scheduler.receiveLayout(() => {});
+    sent[0](true);
+    expect(save).toEqual([false]);
+    expect(sent).toHaveLength(2);
+  } finally {
+    scheduler.reset();
+  }
+});

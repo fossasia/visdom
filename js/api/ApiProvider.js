@@ -296,8 +296,12 @@ const ApiProvider = ({ children }) => {
 
   // Request environment data from the server
   const sendEnvQuery = (envIDs, showAll, live = false) => {
+    if (envIDs.length === 0) {
+      envRequests.current.invalidate();
+      return;
+    }
     const sid = sessionInfo.id;
-    if (!sid || !_socket.current || envIDs.length === 0) return;
+    if (!sid || !_socket.current) return;
     const compare = envIDs.length > 1;
     const key = JSON.stringify([sid, envIDs, compare && !!showAll]);
     const route = compare ? 'compare/' + envIDs.join('+') : 'env/' + envIDs[0];
@@ -412,12 +416,26 @@ const ApiProvider = ({ children }) => {
   };
 
   // Send request to save the current environment
-  const sendEnvSave = (envID, prev_envID, data) => {
-    sendSocketMessage({
-      cmd: 'save',
-      data: data,
-      prev_eid: prev_envID,
-      eid: envID,
+  const sendEnvSave = (envID, prev_envID, data, onSent) => {
+    const requests = envRequests.current;
+    requests.invalidate();
+    // An earlier POST can still change the subscription on this SID.
+    // Send Save only after that request has retired.
+    requests.afterSnapshot((ready) => {
+      if (!ready) {
+        showToast(
+          'A newer environment selection superseded this save.',
+          'info'
+        );
+        return;
+      }
+      const sent = sendSocketMessage({
+        cmd: 'save',
+        data,
+        prev_eid: prev_envID,
+        eid: envID,
+      });
+      if (sent) onSent();
     });
   };
 
