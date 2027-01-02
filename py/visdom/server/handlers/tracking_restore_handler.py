@@ -42,9 +42,12 @@ from visdom.utils.server_utils import (
     check_auth,
     check_readonly_message,
     ensure_env_loaded,
+    env_is_deleting,
     escape_eid,
+    hold_envs,
     run_on_storage_executor,
     save_env_off_loop,
+    watch_env_deletes,
 )
 
 #: Root directory for run files. Override with ``VISDOM_TRACKING_DIR``.
@@ -106,24 +109,32 @@ class _CaptureHandler:
         self.written.clear()
 
 
-async def _replay_calls_paced(calls, send, delay=None):
+async def _replay_calls_paced(calls, send, delay=None, *, is_cancelled=None):
     """Replay calls with async delays so the Tornado loop stays responsive."""
     delay = validate_delay(delay)
     errors = []
     replayed = 0
     last_index = len(calls) - 1
     for index, call in enumerate(calls):
+        if is_cancelled is not None and is_cancelled():
+            raise _RunTargetDeletedError("target environment was deleted during replay")
         # Calls are validated up front. Await each dispatch so the next append
         # sees the pane published by the preceding archive write.
         msg, endpoint = call["msg"], call["endpoint"]
         try:
             await send(msg, endpoint)
         except Exception as exc:
+            if is_cancelled is not None and is_cancelled():
+                raise _RunTargetDeletedError(
+                    "target environment was deleted during replay"
+                ) from exc
             errors.append(
                 f"{endpoint} (win={msg['win']!r}) failed: {type(exc).__name__}: {exc}"
             )
         else:
             replayed += 1
+        if is_cancelled is not None and is_cancelled():
+            raise _RunTargetDeletedError("target environment was deleted during replay")
         if delay and index < last_index:
             await asyncio.sleep(delay)
     return {
@@ -140,6 +151,10 @@ class _RunTooLargeError(RunRestoreError):
 
 class _RunWorkspaceMismatchError(RunRestoreError):
     """Raised when a run belongs to a different workspace."""
+
+
+class _RunTargetDeletedError(RunRestoreError):
+    """Raised when the target environment is deleted or replaced during replay."""
 
 
 def _check_run_workspace_ownership(
@@ -380,16 +395,62 @@ class RestoreRunHandler(BaseHandler):
         eid = escape_eid(eid or default_target_eid(calls, metadata, None))
         calls = retarget_calls(calls, eid)
 
-        await ensure_env_loaded(self, eid)
-        capture = _CaptureHandler(self)
-        summary = await _replay_calls_paced(
-            calls,
-            lambda msg, endpoint: self._dispatch_call(capture, msg, endpoint, eid),
-            delay=delay,
-        )
+        target_env = self.state.get(eid)
 
-        await save_env_off_loop(self, eid)
-        broadcast_envs(self)
+        def _target_invalidated(delete_watch):
+            if delete_watch.deleted or env_is_deleting(self, eid):
+                return True
+            if target_env is not None and self.state.get(eid) is not target_env:
+                return True
+            return False
+
+        try:
+            with hold_envs(self, [eid]), watch_env_deletes(self, eid) as delete_watch:
+                if _target_invalidated(delete_watch):
+                    raise _RunTargetDeletedError(
+                        "target environment was deleted during replay"
+                    )
+                loaded_env = await ensure_env_loaded(self, eid)
+                if _target_invalidated(delete_watch):
+                    raise _RunTargetDeletedError(
+                        "target environment was deleted during replay"
+                    )
+                if target_env is None and loaded_env is not None:
+                    target_env = loaded_env
+
+                capture = _CaptureHandler(self)
+
+                async def _dispatch_guarded(msg, endpoint):
+                    nonlocal target_env
+                    if _target_invalidated(delete_watch):
+                        raise _RunTargetDeletedError(
+                            "target environment was deleted during replay"
+                        )
+                    response = await self._dispatch_call(capture, msg, endpoint, eid)
+                    if target_env is None:
+                        target_env = self.state.get(eid)
+                    return response
+
+                summary = await _replay_calls_paced(
+                    calls,
+                    _dispatch_guarded,
+                    delay=delay,
+                    is_cancelled=lambda: _target_invalidated(delete_watch),
+                )
+                if _target_invalidated(delete_watch):
+                    raise _RunTargetDeletedError(
+                        "target environment was deleted during replay"
+                    )
+                await save_env_off_loop(self, eid)
+                if _target_invalidated(delete_watch):
+                    raise _RunTargetDeletedError(
+                        "target environment was deleted during replay"
+                    )
+                broadcast_envs(self)
+        except _RunTargetDeletedError as e:
+            self.set_status(409)
+            self.write_json({"error": str(e)})
+            return
 
         summary.update(
             {

@@ -16,6 +16,7 @@ format itself (what ``RunTracker``/``TrackedVisdom`` actually produce) is
 covered in ``unit/tracking_restore.py``.
 """
 
+import asyncio
 import json
 import os
 import tempfile
@@ -23,6 +24,7 @@ import time
 from unittest.mock import patch
 
 import pytest
+import tornado.testing
 
 from visdom.server.handlers import tracking_restore_handler
 from visdom.server.workspace_manager import WorkspaceAuthError
@@ -872,3 +874,158 @@ class TestRestoreRunEnforcesWorkspaceOwnership(RestoreRunCase):
 
         self.assertEqual(resp.code, 200, resp.body)
         self.assertEqual(json.loads(resp.body)["replayed"], 1)
+
+
+class TestRestoreRunConcurrentDelete(RestoreRunCase):
+    async def _post_async(self, path, body):
+        return await self.http_client.fetch(
+            self.get_url(path),
+            method="POST",
+            body=json.dumps(body),
+            headers={"Content-Type": "application/json"},
+            raise_error=False,
+        )
+
+    @tornado.testing.gen_test
+    async def test_delete_env_during_paced_replay_does_not_resurrect_env(self):
+        calls = [
+            {
+                "endpoint": "events",
+                "msg": content_args("text", "first", win="w1", eid="orig"),
+            },
+            {
+                "endpoint": "events",
+                "msg": content_args("text", "second", win="w2", eid="orig"),
+            },
+        ]
+        rel_path = self.write_run("run_delete_mid_replay", calls)
+
+        entered_sleep = asyncio.Event()
+        release_sleep = asyncio.Event()
+        broadcasts_from_restore = []
+
+        async def paused_sleep(_delay):
+            entered_sleep.set()
+            await release_sleep.wait()
+
+        real_broadcast = tracking_restore_handler.broadcast_envs
+
+        def record_broadcast(handler):
+            broadcasts_from_restore.append(list(handler.state.keys()))
+            return real_broadcast(handler)
+
+        with patch.object(
+            tracking_restore_handler.asyncio, "sleep", side_effect=paused_sleep
+        ), patch.object(
+            tracking_restore_handler, "broadcast_envs", side_effect=record_broadcast
+        ):
+            restore_task = asyncio.create_task(
+                self._post_async(
+                    "/restore_run",
+                    {"path": rel_path, "eid": "replayed", "delay": 0.1},
+                )
+            )
+            await entered_sleep.wait()
+            self.assertIn("replayed", self._app.state)
+
+            del_resp = await self._post_async("/delete_env", {"eid": "replayed"})
+            self.assertEqual(del_resp.code, 200, del_resp.body)
+
+            release_sleep.set()
+            restore_resp = await restore_task
+
+        self.assertEqual(restore_resp.code, 409, restore_resp.body)
+        self.assertIn("deleted", json.loads(restore_resp.body)["error"])
+        self.assertNotIn("replayed", self._app.state)
+        self.assertNotIn("replayed", self._app.storage.list_envs())
+        self.assertEqual(self._app.storage.load_env("replayed"), {})
+        self.assertEqual(broadcasts_from_restore, [])
+
+    @tornado.testing.gen_test
+    async def test_delete_and_recreate_during_paced_replay_does_not_overwrite_new_env(
+        self,
+    ):
+        calls = [
+            {
+                "endpoint": "events",
+                "msg": content_args("text", "first", win="w1", eid="orig"),
+            },
+            {
+                "endpoint": "events",
+                "msg": content_args("text", "second", win="w2", eid="orig"),
+            },
+        ]
+        rel_path = self.write_run("run_delete_recreate", calls)
+
+        entered_sleep = asyncio.Event()
+        release_sleep = asyncio.Event()
+
+        async def paused_sleep(_delay):
+            entered_sleep.set()
+            await release_sleep.wait()
+
+        with patch.object(
+            tracking_restore_handler.asyncio, "sleep", side_effect=paused_sleep
+        ):
+            restore_task = asyncio.create_task(
+                self._post_async(
+                    "/restore_run",
+                    {"path": rel_path, "eid": "replayed", "delay": 0.1},
+                )
+            )
+            await entered_sleep.wait()
+
+            del_resp = await self._post_async("/delete_env", {"eid": "replayed"})
+            self.assertEqual(del_resp.code, 200, del_resp.body)
+
+            create_resp = await self._post_async(
+                "/events",
+                content_args("text", "brand new", win="fresh", eid="replayed"),
+            )
+            self.assertEqual(create_resp.code, 200, create_resp.body)
+
+            release_sleep.set()
+            restore_resp = await restore_task
+
+        self.assertEqual(restore_resp.code, 409, restore_resp.body)
+        self.assertEqual(set(self.panes("replayed")), {"fresh"})
+
+    @tornado.testing.gen_test
+    async def test_delete_env_during_env_load_does_not_resurrect_env(self):
+        calls = [
+            {
+                "endpoint": "events",
+                "msg": content_args("text", "only", win="w1", eid="orig"),
+            }
+        ]
+        rel_path = self.write_run("run_delete_during_load", calls)
+
+        entered_load = asyncio.Event()
+        release_load = asyncio.Event()
+        real_ensure = tracking_restore_handler.ensure_env_loaded
+
+        async def paused_ensure(handler, eid):
+            entered_load.set()
+            await release_load.wait()
+            return await real_ensure(handler, eid)
+
+        with patch.object(
+            tracking_restore_handler, "ensure_env_loaded", side_effect=paused_ensure
+        ):
+            restore_task = asyncio.create_task(
+                self._post_async(
+                    "/restore_run",
+                    {"path": rel_path, "eid": "replayed"},
+                )
+            )
+            await entered_load.wait()
+
+            del_resp = await self._post_async("/delete_env", {"eid": "replayed"})
+            self.assertEqual(del_resp.code, 200, del_resp.body)
+
+            release_load.set()
+            restore_resp = await restore_task
+
+        self.assertEqual(restore_resp.code, 409, restore_resp.body)
+        self.assertNotIn("replayed", self._app.state)
+        self.assertNotIn("replayed", self._app.storage.list_envs())
