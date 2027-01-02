@@ -577,6 +577,112 @@ def test_opts2layout_merges_plotly_layoutopts():
     assert layout["title"] == {"text": "raw"}
 
 
+def test_opts2layout_keeps_opts_given_beside_layoutopts():
+    """A raw axis or margin setting adds to the named options, not replaces them."""
+    plotly = {"xaxis": {"tickangle": 45}, "margin": {"l": 100}}
+    layout = _opts2layout({"xlabel": "epoch", "layoutopts": {"plotly": plotly}})
+    assert layout["xaxis"] == {"title": {"text": "epoch"}, "tickangle": 45}
+    assert layout["margin"] == {"l": 100, "r": 60, "t": 60, "b": 60}
+
+
+def test_opts2layout_keeps_3d_axis_labels_beside_a_camera():
+    camera = {"eye": {"x": 2, "y": 2, "z": 1}}
+    opts = {"xlabel": "lr", "layoutopts": {"plotly": {"scene": {"camera": camera}}}}
+    scene = _opts2layout(opts, is3d=True)["scene"]
+    assert scene == {"xaxis": {"title": {"text": "lr"}}, "camera": camera}
+
+
+def test_opts2layout_lets_layoutopts_win_over_the_same_option():
+    plotly = {"xaxis": {"title": "raw"}, "yaxis": {}}
+    opts = {"xlabel": "x", "ylabel": "y", "layoutopts": {"plotly": plotly}}
+    layout = _opts2layout(opts)
+    assert layout["xaxis"] == {"title": {"text": "raw"}}
+    assert layout["yaxis"] == {}
+
+
+TICKS = {"xtickvals": [1, 2], "xticklabels": ["a", "b"]}
+BOUNDS = {"xtickmin": 0, "xtickmax": 10, "xtickstep": 2}
+DATES = {"xtickmin": "2026-01-01", "xtickmax": "2026-02-01"}
+
+
+@pytest.mark.parametrize("is3d", [False, True])
+@pytest.mark.parametrize(
+    "opts, raw, expected",
+    [
+        # Custom ticks, a step and a count exclude each other.
+        (TICKS, {"dtick": 1}, {"dtick": 1}),
+        (TICKS, {"nticks": 3}, {"nticks": 3}),
+        (BOUNDS, {"dtick": 0}, {"range": [0, 10], "dtick": 0}),
+        (BOUNDS, {"nticks": 3}, {"range": [0, 10], "nticks": 3}),
+        # Labels belong to the tick positions they were given with.
+        (TICKS, {"tickvals": [5]}, {"tickvals": [5]}),
+        (TICKS, {"tickvals": (1, 2)}, None),
+        (
+            {"xticklabels": ["a"]},
+            {"tickvals": [5]},
+            {"tickvals": [5], "ticktext": ["a"]},
+        ),
+        # A log axis reads its range and step as powers of ten.
+        (BOUNDS, {"type": "log"}, {"type": "log"}),
+        (
+            {**BOUNDS, "xtickmin": 1, "xtype": "log"},
+            {"type": "linear"},
+            {"type": "linear"},
+        ),
+        ({**TICKS, "xtype": "log"}, {"type": "log"}, None),
+        ({"xtickmin": 0, "xtickmax": 9}, {"type": "linear"}, None),
+        # A category axis reads them as positions, a date axis as milliseconds.
+        (BOUNDS, {"type": "category"}, {"type": "category"}),
+        (BOUNDS, {"type": "date"}, {"type": "date"}),
+        ({**BOUNDS, "xtype": "linear"}, {"type": "date"}, {"type": "date"}),
+        ({**BOUNDS, "xtype": "category"}, {"type": "linear"}, {"type": "linear"}),
+        ({**BOUNDS, "xtype": "category"}, {"type": "category"}, None),
+        # Dates given as text fit a date axis, and only that.
+        (DATES, {"type": "date"}, None),
+        (DATES, {"type": "category"}, {"type": "category"}),
+        (DATES, {"type": "linear"}, {"type": "linear"}),
+        # Plotly reads other numbers given as text as numbers.
+        ({"xtickmin": "10", "xtickmax": "30"}, {"type": "linear"}, None),
+        ({"xtickmin": "10", "xtickmax": "30"}, {"type": "log"}, {"type": "log"}),
+        ({"xtickmin": "2026", "xtickmax": "2027"}, {"type": "date"}, None),
+        # Raw fields given together are all kept.
+        (BOUNDS, {"type": "log", "range": [0, 2]}, {"type": "log", "range": [0, 2]}),
+    ],
+)
+def test_opts2layout_drops_axis_fields_a_raw_one_makes_stale(is3d, opts, raw, expected):
+    def axis(**extra):
+        layout = _opts2layout({**opts, **extra}, is3d=is3d)
+        return (layout["scene"] if is3d else layout)["xaxis"]
+
+    axes = {"xaxis": raw}
+    if expected is None:  # Nothing is stale: the raw fields are only added.
+        expected = {**axis(), **raw}
+    assert axis(layoutopts={"plotly": {"scene": axes} if is3d else axes}) == expected
+
+
+def test_opts2layout_lets_a_raw_aspect_ratio_replace_the_aspect_mode():
+    ratio = {"x": 1, "y": 1, "z": 2}
+    plotly = {"scene": {"aspectratio": ratio}}
+    opts = {"aspectmode": "cube", "layoutopts": {"plotly": plotly}}
+    assert _opts2layout(opts, is3d=True)["scene"] == {"aspectratio": ratio}
+
+
+@pytest.mark.parametrize("ratio", [{}, None])
+def test_opts2layout_keeps_the_aspect_mode_when_a_raw_ratio_is_empty(ratio):
+    plotly = {"scene": {"aspectratio": ratio}}
+    opts = {"aspectmode": "cube", "layoutopts": {"plotly": plotly}}
+    assert _opts2layout(opts, is3d=True)["scene"]["aspectmode"] == "cube"
+
+
+def test_opts2layout_does_not_merge_layoutopts_into_the_caller_opts():
+    font = {"size": 10}
+    plotly = {"xaxis": {"tickfont": {"color": "red"}}}
+    layout = _opts2layout({"xtickfont": font, "layoutopts": {"plotly": plotly}})
+    assert layout["xaxis"]["tickfont"] == {"size": 10, "color": "red"}
+    assert font == {"size": 10}
+    assert plotly == {"xaxis": {"tickfont": {"color": "red"}}}
+
+
 def test_opts2layout_ignores_layoutopts_for_another_backend():
     """Only the plotly key is read; anything else is left for its own backend."""
     layout = _opts2layout({"layoutopts": {"matplotlib": {"hovermode": "x"}}})

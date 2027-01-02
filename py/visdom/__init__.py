@@ -676,6 +676,60 @@ def _axisformat3d(xyz, opts):
         }
 
 
+def _are_numbers(values):
+    """Whether every value is a number or text that reads as one."""
+    try:
+        return all(math.isfinite(float(value)) for value in values)
+    except (TypeError, ValueError):
+        return False
+
+
+def _drop_overridden_fields(layout, extra):
+    """Drop generated fields that would hide or distort a raw one in ``extra``.
+
+    Plotly reads some fields together, so replacing one makes others stale.
+    """
+    stale = []
+    if extra.get("dtick") is not None or extra.get("nticks") is not None:
+        # Custom ticks beat a step, and a step beats a count.
+        stale += ["tickvals", "ticktext", "dtick", "nticks"]
+    elif extra.get("tickvals") is not None and layout.get("tickvals") is not None:
+        if not np.array_equal(layout["tickvals"], extra["tickvals"]):
+            # The labels were written for the old tick positions.
+            stale += ["ticktext"]
+    if "type" in extra:
+        old, new = layout.get("type"), extra["type"]
+        linear = (None, "-", "linear")
+        limits = layout.get("range") or ()
+        if old is None and any(isinstance(limit, str) for limit in limits):
+            # Text is a date, unless a linear axis can read it as a number.
+            if new not in linear or not _are_numbers(limits):
+                old = "date"
+        if old != new and not (old in linear and new in linear):
+            # Log axes count in powers of ten, category axes in positions and
+            # date axes in milliseconds, so limits and steps don't carry over.
+            stale += ["range", "dtick", "nticks"]
+    if extra.get("aspectratio"):
+        # Plotly only uses a ratio when no other aspect mode is set.
+        stale += ["aspectmode"]
+    for name in stale:
+        layout.pop(name, None)
+
+
+def _merge_layoutopts(layout, extra):
+    """Add raw Plotly settings to ``layout``, field by field inside its objects.
+
+    Anything but a nonempty dict replaces the current value, so an explicit
+    ``{}`` or ``None`` still clears it.
+    """
+    _drop_overridden_fields(layout, extra)
+    for name, value in extra.items():
+        if value and isinstance(value, dict) and isinstance(layout.get(name), dict):
+            _merge_layoutopts(layout[name], value)
+        else:
+            layout[name] = value
+
+
 def _secondary_axes(layout):
     """Names of the extra x and y axes in ``layout``, such as ``yaxis2``."""
     return [name for name in layout if re.fullmatch(r"[xy]axis\d+", str(name))]
@@ -727,11 +781,12 @@ def _opts2layout(opts, is3d=False, *, partial=False):
     if opts.get("stacked") or (partial and opts.get("stacked") is not None):
         layout["barmode"] = "stack" if opts.get("stacked") else "group"
 
+    # This copies the nested dicts, so the merge below never edits the caller's.
+    layout = _normalize_title_strings(layout)
     layout_opts = opts.get("layoutopts")
     if layout_opts is not None:
         if "plotly" in layout_opts:
-            layout.update(layout_opts["plotly"])
-    layout = _normalize_title_strings(layout)
+            _merge_layoutopts(layout, _normalize_title_strings(layout_opts["plotly"]))
     if not partial:
         layout = _scrub_dict(layout)
         if tight and not is3d:
@@ -5845,7 +5900,7 @@ class Visdom(object):
         # x axis is in label values, though, and a category axis would read it
         # as positions, so there the type is left to Plotly. The y axis needs
         # no such care: being reversed, it is always drawn in full.
-        # ``layoutopts`` replaces a whole axis, so the type option is read again.
+        # ``layoutopts`` can clear a whole axis, so the type option is read again.
         if opts.get("xtype") is not None:
             layout["xaxis"].setdefault("type", opts["xtype"])
         elif layout["xaxis"].get("range") is None:

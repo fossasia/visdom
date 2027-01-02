@@ -1167,6 +1167,16 @@ def test_update_window_opts_routes_env(capture_send):
             {"layoutopts": {"plotly": {"showlegend": True, "margin": {"r": 7}}}},
             {"showlegend": True, "margin": {"r": 7}},
         ),
+        (
+            {
+                "xlabel": "epoch",
+                "layoutopts": {"plotly": {"xaxis": {"tickangle": 45}}},
+            },
+            {
+                "xaxis": {"title": {"text": "epoch"}, "tickangle": 45},
+                "scene": {"xaxis": {"title": {"text": "epoch"}}},
+            },
+        ),
     ],
 )
 def test_update_window_opts_only_sends_requested_layout(capture_send, opts, expected):
@@ -2112,9 +2122,14 @@ def test_non_finite_limits_reset_a_log_range(capture_send, dims, axis, retyped, 
 @every_axis
 @pytest.mark.parametrize(
     "override, expected",
-    [({"range": [1, 3]}, [1, 3]), ({"title": {"text": "new"}}, [0, 2])],
+    [
+        ({"range": [1, 3]}, [1, 3]),
+        ({"type": "log"}, [0, 2]),
+        # The limits are kept beside a raw title, so they are fitted.
+        ({"title": {"text": "new"}}, pytest.approx([0, np.log10(3)])),
+    ],
 )
-def test_an_explicit_plotly_axis_is_not_fitted(
+def test_only_an_explicit_plotly_range_or_type_is_not_fitted(
     capture_send, dims, axis, override, expected
 ):
     plotly = {axis + "axis": override}
@@ -2125,6 +2140,33 @@ def test_an_explicit_plotly_axis_is_not_fitted(
     }
     merged = updated_axis(capture_send, dims, axis, LOG_LIMITS, updated, prefix="")
     assert merged["range"] == expected
+
+
+@every_axis
+@pytest.mark.parametrize(
+    "old_type, low, raw, expected",
+    [
+        ("log", 1, {"nticks": 7}, pytest.approx([0, 3])),
+        ("log", 1, {"nticks": 7, "dtick": 1}, pytest.approx([0, 3])),
+        # A log axis cannot show 0, so only the count is left.
+        ("log", 0, {"nticks": 7}, None),
+        ("linear", 1, {"nticks": 7, "type": "log"}, pytest.approx([0, 2])),
+    ],
+)
+@pytest.mark.filterwarnings("ignore:.*tickmin and:UserWarning")
+def test_an_explicit_plotly_tick_count_is_kept(
+    capture_send, dims, axis, old_type, low, raw, expected
+):
+    plotly = {axis + "axis": raw}
+    updated = {
+        axis + "tickmin": low,
+        axis + "tickmax": 1000,
+        "layoutopts": {"plotly": {"scene": plotly} if dims == 3 else plotly},
+    }
+    created = {**LOG_LIMITS, "type": old_type}
+    merged = updated_axis(capture_send, dims, axis, created, updated, prefix="")
+    assert merged["nticks"] == 7
+    assert merged.get("range") == expected
 
 
 @every_axis
@@ -2175,6 +2217,29 @@ def test_naming_the_type_of_an_untyped_axis_keeps_the_range(capture_send, dims, 
     created = {"tickmin": 1, "tickmax": 100}
     merged = updated_axis(capture_send, dims, axis, created, {"type": "linear"})
     assert merged["range"] == [1, 100]
+
+
+@every_axis
+@pytest.mark.parametrize("new_type", ["category", "date", "log"])
+@pytest.mark.parametrize("step", [{}, {"dtick": 1}])
+def test_a_raw_type_clears_the_old_limits_and_step(
+    capture_send, dims, axis, new_type, step
+):
+    created = {"type": "linear", "tickmin": 10, "tickmax": 30, "tickstep": 5}
+    raw = {"type": new_type, **step}
+    updated = {
+        axis + "tickmin": 10,
+        axis + "tickmax": 30,
+        "layoutopts": {"plotly": {axis + "axis": raw}},
+    }
+    if dims == 3:
+        updated["layoutopts"] = {"plotly": {"scene": {axis + "axis": raw}}}
+    merged = updated_axis(capture_send, dims, axis, created, updated, prefix="")
+    # Only a log axis can show the old range, once it is converted.
+    expected = pytest.approx([1, np.log10(30)]) if new_type == "log" else None
+    assert merged.get("range") == expected
+    assert merged.get("dtick") == step.get("dtick")
+    assert "nticks" not in merged
 
 
 @every_axis
