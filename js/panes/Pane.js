@@ -167,6 +167,7 @@ var Pane = forwardRef((props, ref) => {
       role="presentation"
       className={windowClassNames}
       onClick={handleOnFocus}
+      onFocus={handleOnFocus}
       onDoubleClick={handleReset}
       onWheel={handleZoom}
       onMouseMove={handleMouseMove}

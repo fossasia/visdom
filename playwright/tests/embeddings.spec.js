@@ -279,7 +279,376 @@ test('embedding pane handles global key events only while focused', async ({
     await title.click();
     await expect(page.locator('.window.focus')).toHaveCount(1);
     expect(await keyDownPrevented()).toBe(true);
+
+    // Tab and modifier shortcuts are not prevented while onEvent is subscribed.
+    const dispatchKeyDown = (eventInit) =>
+      layoutWrapper.evaluate((el, init) => {
+        const event = new KeyboardEvent('keydown', {
+          ...init,
+          bubbles: true,
+          cancelable: true,
+        });
+        el.dispatchEvent(event);
+        return event.defaultPrevented;
+      }, eventInit);
+
+    for (const init of [
+      { key: 'Tab' },
+      { key: 'r', ctrlKey: true },
+      { key: 'l', metaKey: true },
+      { key: 'ArrowLeft', altKey: true },
+    ]) {
+      await expect(page.locator('.window.focus')).toHaveCount(1);
+      expect(await dispatchKeyDown(init)).toBe(false);
+    }
   } finally {
     await request.post('/delete_env', { data: { eid: env } });
+  }
+});
+
+test('embedding back and selection mode buttons do not trap keyboard focus', async ({
+  page,
+  request,
+}) => {
+  await page.route('**/circle-sprite.png', (route) =>
+    route.fulfill({
+      contentType: 'image/png',
+      body: Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
+        'base64'
+      ),
+    })
+  );
+
+  const env = `embedding-keyboard-${Date.now()}`;
+  let envCreated = false;
+  try {
+    const response = await request.post('/events', {
+      data: {
+        eid: env,
+        win: 'embedding-keyboard',
+        opts: { title: 'Embedding keyboard controls' },
+        data: [
+          {
+            type: 'embeddings',
+            content: {
+              data: [
+                {
+                  position: [0, 0],
+                  group: 0,
+                  name: 'Entity 0',
+                  label: 0,
+                  idx: 0,
+                },
+              ],
+            },
+          },
+        ],
+      },
+    });
+    envCreated = response.ok();
+    expect(response.ok()).toBe(true);
+
+    const drilldownOne = await request.post('/update', {
+      data: {
+        eid: env,
+        win: 'embedding-keyboard',
+        data: {
+          update_type: 'RegionSelected',
+          points: [
+            {
+              position: [0.25, 0.25],
+              group: 0,
+              name: 'Entity 0',
+              label: 0,
+              idx: 0,
+            },
+          ],
+        },
+      },
+    });
+    expect(drilldownOne.ok()).toBe(true);
+
+    const drilldownTwo = await request.post('/update', {
+      data: {
+        eid: env,
+        win: 'embedding-keyboard',
+        data: {
+          update_type: 'RegionSelected',
+          points: [
+            {
+              position: [0.5, 0.5],
+              group: 0,
+              name: 'Entity 0',
+              label: 0,
+              idx: 0,
+            },
+          ],
+        },
+      },
+    });
+    expect(drilldownTwo.ok()).toBe(true);
+
+    let popCount = 0;
+    const recordCommand = (raw) => {
+      try {
+        const msg = JSON.parse(raw);
+        if (msg.cmd === 'pop_embeddings_pane') {
+          popCount += 1;
+        }
+      } catch (_err) {
+        // ignore non-JSON frames
+      }
+    };
+    page.on('websocket', (ws) => {
+      ws.on('framesent', (frame) => recordCommand(frame.payload));
+    });
+    page.on('request', (req) => {
+      if (req.method() === 'POST' && req.url().includes('/socket_wrap')) {
+        try {
+          const body = req.postDataJSON();
+          if (body && body.message_type === 'send') {
+            recordCommand(body.message);
+          }
+        } catch (_err) {
+          // ignore non-JSON bodies
+        }
+      }
+    });
+
+    await page.goto(`/env/${env}`, { waitUntil: 'networkidle' });
+    const pane = page.locator('.window').filter({
+      has: page.getByText('Embedding keyboard controls', { exact: true }),
+    });
+    const backButton = pane.locator('[role="button"][title="Go back"]');
+    const selectionButton = pane.locator(
+      '[role="button"][title="Selection mode"]'
+    );
+    const selectionHint = pane.getByText(
+      'Selection mode: Drag a selection around points to re-run embeddings on'
+    );
+
+    await expect(backButton).toBeVisible();
+    await expect(selectionButton).toBeVisible();
+
+    // Tab and Shift+Tab move focus away from both buttons while keeping the pane focused.
+    const title = pane.getByText('Embedding keyboard controls', {
+      exact: true,
+    });
+    await title.click();
+    await expect(page.locator('.window.focus')).toHaveCount(1);
+    await page.evaluate(
+      () =>
+        new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(resolve))
+        )
+    );
+
+    await backButton.focus();
+    await expect(backButton).toBeFocused();
+    await expect(page.locator('.window.focus')).toHaveCount(1);
+    await page.keyboard.press('Tab');
+    await expect(selectionButton).toBeFocused();
+    await expect(page.locator('.window.focus')).toHaveCount(1);
+    await page.keyboard.press('Shift+Tab');
+    await expect(backButton).toBeFocused();
+    await expect(page.locator('.window.focus')).toHaveCount(1);
+    await page.keyboard.press('Tab');
+    await expect(selectionButton).toBeFocused();
+    await expect(page.locator('.window.focus')).toHaveCount(1);
+
+    // Back button has an accurate tooltip.
+    await expect(backButton).toHaveAttribute('title', 'Go back');
+
+    // Modified Space/Enter shortcuts are ignored by both buttons.
+    const dispatchKey = (locator, init) =>
+      locator.evaluate((el, eventInit) => {
+        const event = new KeyboardEvent('keydown', {
+          ...eventInit,
+          bubbles: true,
+          cancelable: true,
+        });
+        el.dispatchEvent(event);
+        return event.defaultPrevented;
+      }, init);
+
+    for (const mod of [
+      { ctrlKey: true },
+      { metaKey: true },
+      { altKey: true },
+    ]) {
+      expect(await dispatchKey(selectionButton, { key: ' ', ...mod })).toBe(
+        false
+      );
+      expect(await dispatchKey(selectionButton, { key: 'Enter', ...mod })).toBe(
+        false
+      );
+      await expect(selectionHint).toBeHidden();
+      expect(await dispatchKey(backButton, { key: ' ', ...mod })).toBe(false);
+      expect(await dispatchKey(backButton, { key: 'Enter', ...mod })).toBe(
+        false
+      );
+      expect(popCount).toBe(0);
+    }
+
+    // Space and Enter toggle selection mode; repeated keydown events are ignored.
+    const dispatchRepeatKey = (locator, key) =>
+      dispatchKey(locator, { key, repeat: true });
+
+    await page.keyboard.press('Space');
+    await expect(selectionHint).toBeVisible();
+    expect(await dispatchRepeatKey(selectionButton, ' ')).toBe(true);
+    await expect(selectionHint).toBeVisible();
+    expect(await dispatchRepeatKey(selectionButton, 'Enter')).toBe(true);
+    await expect(selectionHint).toBeVisible();
+    await page.keyboard.press('Space');
+    await expect(selectionHint).toBeHidden();
+    await page.keyboard.press('Enter');
+    await expect(selectionHint).toBeVisible();
+    await page.keyboard.press('Enter');
+    await expect(selectionHint).toBeHidden();
+
+    // Mouse click still activates selection mode.
+    await selectionButton.click();
+    await expect(selectionHint).toBeVisible();
+
+    // Enter and Space each pop one drilldown level; repeated keydown events are ignored.
+    await backButton.focus();
+    await expect(backButton).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect.poll(() => popCount).toBe(1);
+    await expect(backButton).toBeVisible();
+    await backButton.focus();
+    await expect(backButton).toBeFocused();
+    expect(await dispatchRepeatKey(backButton, 'Enter')).toBe(true);
+    expect(await dispatchRepeatKey(backButton, ' ')).toBe(true);
+    await page.waitForTimeout(150);
+    expect(popCount).toBe(1);
+    await expect(backButton).toBeVisible();
+    await page.keyboard.press('Space');
+    await expect.poll(() => popCount).toBe(2);
+    await expect(backButton).toBeHidden();
+  } finally {
+    if (envCreated) {
+      await request.post('/delete_env', { data: { eid: env } });
+    }
+  }
+});
+
+test('moving focus with Tab to another pane transfers focused state and keyboard events', async ({
+  page,
+  request,
+}) => {
+  const env = `embeddings-tab-transfer-${Date.now()}`;
+  const keyTargets = [];
+  let envCreated = false;
+
+  const recordOutgoing = (raw) => {
+    try {
+      const msg = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      const inner =
+        msg && msg.message_type === 'send' && typeof msg.message === 'string'
+          ? JSON.parse(msg.message)
+          : msg;
+      if (
+        inner &&
+        inner.cmd === 'forward_to_vis' &&
+        inner.data &&
+        (inner.data.event_type === 'KeyPress' ||
+          inner.data.event_type === 'KeyDown') &&
+        inner.data.key === 'k'
+      ) {
+        keyTargets.push(inner.data.target);
+      }
+    } catch (_err) {
+      // ignore unrelated frames
+    }
+  };
+
+  page.on('websocket', (ws) => {
+    ws.on('framesent', (frame) => recordOutgoing(frame.payload));
+  });
+  page.on('request', (req) => {
+    if (req.url().includes('/socket_wrap') && req.method() === 'POST') {
+      const data = req.postData();
+      if (data) recordOutgoing(data);
+    }
+  });
+
+  const makeEmbeddingPayload = (win, title) => ({
+    eid: env,
+    win,
+    opts: { title },
+    data: [
+      {
+        type: 'embeddings',
+        content: {
+          data: [
+            {
+              position: [0, 0],
+              group: 0,
+              name: 'Entity 0',
+              label: 0,
+              idx: 0,
+            },
+          ],
+        },
+      },
+    ],
+  });
+
+  try {
+    const firstRes = await request.post('/events', {
+      data: makeEmbeddingPayload('embedding-first', 'First Pane'),
+    });
+    envCreated = firstRes.ok();
+    expect(firstRes.ok()).toBe(true);
+
+    const secondRes = await request.post('/events', {
+      data: makeEmbeddingPayload('embedding-second', 'Second Pane'),
+    });
+    expect(secondRes.ok()).toBe(true);
+
+    await page.goto(`/env/${env}`, { waitUntil: 'networkidle' });
+    const firstPane = page.locator('.window', { hasText: 'First Pane' });
+    const secondPane = page.locator('.window', { hasText: 'Second Pane' });
+    await expect(firstPane).toBeVisible();
+    await expect(secondPane).toBeVisible();
+
+    const firstControl = firstPane.locator('button').first();
+    await firstControl.focus();
+    await expect
+      .poll(() =>
+        firstPane.evaluate((el) => el.contains(document.activeElement))
+      )
+      .toBe(true);
+    await expect(firstPane).toHaveClass(/\bfocus\b/);
+    await expect(secondPane).not.toHaveClass(/\bfocus\b/);
+
+    // Press Tab until focus enters a control inside the second pane.
+    let reachedSecondPane = false;
+    for (let i = 0; i < 15; i += 1) {
+      await page.keyboard.press('Tab');
+      const insideSecond = await secondPane.evaluate((el) =>
+        el.contains(document.activeElement)
+      );
+      if (insideSecond) {
+        reachedSecondPane = true;
+        break;
+      }
+    }
+    expect(reachedSecondPane).toBe(true);
+
+    await expect(firstPane).not.toHaveClass(/\bfocus\b/);
+    await expect(secondPane).toHaveClass(/\bfocus\b/);
+    await expect(page.locator('.window.focus')).toHaveCount(1);
+
+    await page.keyboard.press('k');
+    await expect.poll(() => keyTargets.length).toBeGreaterThan(0);
+    expect(keyTargets.every((t) => t === 'embedding-second')).toBe(true);
+  } finally {
+    if (envCreated) {
+      await request.post('/delete_env', { data: { eid: env } });
+    }
   }
 });

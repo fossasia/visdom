@@ -742,7 +742,12 @@ const App = () => {
     } else if (callback) callback();
   };
 
-  const blurPane = () => {
+  const blurPane = (e) => {
+    const relatedTarget = e && e.relatedTarget;
+    const focusedPane = e && e.currentTarget.querySelector('.window.focus');
+    if (focusedPane && focusedPane.contains(relatedTarget)) {
+      return;
+    }
     if (latestRef.current.focusedPaneID != null) setFocusedPaneID(null);
   };
 
