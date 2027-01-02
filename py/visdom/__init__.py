@@ -3391,20 +3391,19 @@ class Visdom(object):
             text = str(text)
         data = [{"content": text, "type": "text"}]
 
+        msg = {
+            "data": data,
+            "win": win,
+            "eid": env,
+            "opts": opts,
+        }
         if append:
             endpoint = "update"
+            msg["append"] = True
         else:
             endpoint = "events"
 
-        return self._send(
-            {
-                "data": data,
-                "win": win,
-                "eid": env,
-                "opts": opts,
-            },
-            endpoint=endpoint,
-        )
+        return self._send(msg, endpoint=endpoint)
 
     def properties(self, data, win=None, env=None, opts=None):
         """

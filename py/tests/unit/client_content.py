@@ -111,6 +111,42 @@ def test_text_append_switches_endpoint_to_update(capture_send):
     sent = capture_send(lambda v: v.text("more", win="w1", append=True))
     assert sent["endpoint"] == "update"
     assert sent["payload"]["win"] == "w1"
+    assert sent["payload"]["append"] is True
+
+
+def test_text_without_append_omits_append_flag(capture_send):
+    sent = capture_send(lambda v: v.text("hello", win="w1", append=False))
+    assert sent["endpoint"] == "events"
+    assert "append" not in sent["payload"]
+
+
+def test_text_append_creates_missing_window_on_server(capture_send):
+    """UpdateHandler.wrap_func only creates a missing window when append is truthy."""
+    from visdom.server.handlers.web_handlers import UpdateHandler
+
+    sent = capture_send(lambda v: v.text("hello", win="t1", append=True))
+
+    class _Handler:
+        state = {"main": {"jsons": {}, "reload": {}}}
+        subs = {}
+
+        def __init__(self):
+            self.written = []
+            self.dirty = []
+
+        def write(self, msg):
+            self.written.append(msg)
+
+        def write_text(self, msg):
+            self.written.append(msg)
+
+        def mark_dirty(self, eid):
+            self.dirty.append(eid)
+
+    handler = _Handler()
+    UpdateHandler.wrap_func(handler, sent["payload"])
+    assert "t1" in handler.state["main"]["jsons"]
+    assert handler.written != ["win does not exist"]
 
 
 def test_text_routes_win_env_and_opts(capture_send):
