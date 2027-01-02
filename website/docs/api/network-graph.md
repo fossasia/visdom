@@ -10,6 +10,8 @@ description: Draw network graphs with nodes and edges
 vis.graph(edges, edgeLabels=None, nodeLabels=None, opts=dict(), env=None, win=None)
 ```
 
+Run `python -m pip install "visdom[graph]"` to install NetworkX.
+
 This function draws a graph, in which the nodes and edges are taken from a 2-D matrix of size `[N, 2]` where each row contains a source and destination node value. The numeric value used to define nodes should be strictly between `0` and `n-1`, where `n` is the number of nodes.
 
 ## Example

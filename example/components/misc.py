@@ -1,6 +1,7 @@
 import urllib
 import tempfile
 import os.path
+from importlib.util import find_spec
 import numpy as np
 import json
 
@@ -71,6 +72,9 @@ def misc_video_download(viz, env, args):
 
 # audio demo:
 def misc_audio_basic(viz, env, args):
+    if find_spec("scipy") is None:
+        print('Skipped tensor audio demo. To enable it, install "visdom[audio]".')
+        return
     tensor = np.random.uniform(-1, 1, 441000)
     viz.audio(tensor=tensor, opts={"sample_frequency": 441000}, env=env)
 

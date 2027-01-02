@@ -179,16 +179,45 @@ Using the view dropdown it is possible to select previously saved views, restori
 
 
 ## Setup
-Python and web clients come bundled with the python server.
+The default install includes the Python client, server and web dashboard.
+It supports common plots, images, audio files and offline logging.
 
 Install from pip
 ```bash
-> pip install visdom
+python -m pip install visdom
 ```
+
+Install extras in the environment that runs your Python client.
+
+| Feature | Install command |
+| --- | --- |
+| [Audio from tensors](#visaudio) with SciPy | `python -m pip install "visdom[audio]"` |
+| [Network graphs](#visgraph) with NetworkX | `python -m pip install "visdom[graph]"` |
+| [Embeddings](#visembeddings) with openTSNE | `python -m pip install "visdom[embeddings]"` |
+| All three plotting extras | `python -m pip install "visdom[full]"` |
+
+By default, a missing plotting dependency raises an error with the install
+command. Visdom never prompts or runs pip unless you opt in on the Python client.
+
+```python
+from visdom import Visdom
+
+vis = Visdom(prompt_install=True)
+```
+
+If a plotting package is missing, the client asks once at startup in a foreground
+terminal. Choose `y` to allow this client to install packages as needed, `n` to
+ask before each install, or press Enter to keep installation disabled.
+Nothing is installed at startup. Pip can change other package versions in the
+current Python environment. For unattended jobs, install the extras up front.
+
+**Upgrading?** Run `python -m pip install --upgrade "visdom[full]"` to keep
+the previous default dependencies. Use `visdom[full]` in requirements files
+to include them in fresh environments. The `notebook` extra remains separate.
 
 Install from source
 ```bash
-> pip install git+https://github.com/fossasia/visdom
+python -m pip install git+https://github.com/fossasia/visdom
 ```
 
 **Optional:** To save Plotly figures to image files from code (e.g. PNG/SVG) without using the browser download button, install `plotly` and `kaleido`: `pip install plotly kaleido`. See [vis.plotlyplot](#visplotlyplot) and [vis.save_plotly_figure](#visplotlyplot).
@@ -305,6 +334,10 @@ If you have cloned this repository, you can run our demo showcase.
 python example/demo.py
 ```
 
+The showcase skips network graphs and tensor audio when their extras are missing.
+The MNIST embeddings demo skips if neither openTSNE nor the [bhtsne fallback](#visembeddings) is available.
+Run `python -m pip install "visdom[full]"` to enable all three.
+
 The same showcase for the asyncio client — concurrent plots, a single-request append loop and a coroutine event handler — is in [`example/async_demo.py`](example/async_demo.py); see [Async usage](#async-usage-python-only).
 ```bash
 python example/async_demo.py
@@ -331,6 +364,7 @@ The python visdom client takes a few options:
 - `workspace`: workspace sent as the `X-Visdom-Workspace` header alongside `api_key`, required when `api_key` is given (default: `None`)
 - `proxies`: Dictionary mapping protocol to the URL of the proxy (e.g. {`http`: `foo.bar:3128`}) to be used on each Request. (default: `None`)
 - `offline`: Flag to run visdom in offline mode, where all requests are logged to file rather than to the server. Requires `log_to_filename` is set. In offline mode, all visdom commands that don't create or update plots will simply return `True`. (default: `False`)
+- `prompt_install` (default `False`) enables the [startup choice for optional plotting packages](#setup). CI, background jobs, worker threads and noninteractive sessions never prompt or run pip.
 - `use_preflight_checks`: Ask the server whether a window exists before an `update='append'` or a `store_history=True` frame, which costs a second round trip per call. Set it to `False` to send one request and let the server create the window if it isn't there -- roughly halving the requests of an append loop. Requires a server new enough to lay out a window it creates from an append; against an older one such a window comes out unstyled. (default: `True`)
 
 Other options are either currently unused (endpoint, ipv6) or used for internal functionality.
@@ -1150,8 +1184,9 @@ The following `opts` are supported:
 
 - `opts.sample_frequency`: sample frequency of a `tensor` (`integer` > 0, a whole-number float such as `16e3` is accepted; default = 44100). An `audiofile` plays at its own rate, so the value is passed through unchecked.
 
-Known issue: Visdom uses scipy to convert tensor inputs to wave files. Some
-versions of Chrome are known not to play these wave files (Firefox and Safari work fine).
+Audio files work with the default install. For tensors, run
+`python -m pip install "visdom[audio]"` to install SciPy for WAV encoding. Some
+versions of Chrome are known not to play these WAV files (Firefox and Safari work fine).
 
 #### vis.video
 This function plays a video. It takes as input the filename or `pathlib.Path` of the video
@@ -1217,7 +1252,11 @@ viz.save_plotly_figure(fig, "my_plot.png")
 
 #### vis.embeddings
 
-This function visualizes a collection of features using t-SNE dimensionality reduction (powered by [openTSNE](https://github.com/pavlin-policar/openTSNE) or [bhtsne](https://github.com/lvdmaaten/bhtsne) as a fallback). `openTSNE` is installed automatically as a dependency of visdom, so this feature works out of the box.
+This function visualizes features using t-SNE dimensionality reduction. Run
+`python -m pip install "visdom[embeddings]"` to install [openTSNE](https://github.com/pavlin-policar/openTSNE).
+If openTSNE is unavailable, Visdom looks for [bhtsne](https://github.com/lvdmaaten/bhtsne)
+at `visdom.extra_deps.bhtsne.bhtsne` (`py/visdom/extra_deps/bhtsne/bhtsne.py`
+in a source checkout). The standalone `bhtsne` package does not provide this module.
 
 The function accepts the following arguments:
 - `features`: a list of tensors
@@ -1689,6 +1728,8 @@ This is the image of the output:
 
 #### vis.graph
 
+Run `python -m pip install "visdom[graph]"` to install NetworkX.
+
 This function draws a graph, in which the nodes and edges are taken from a 2-D matrix of size [,2] where each row contains a source and destination node value. The numeric value used to define nodes should be strictly between (0 to n-1), where n is the number of nodes.
 
 There are two optional arguments :
@@ -1983,7 +2024,7 @@ reaper threads and forgets the clients.
 
 IPython is not a visdom dependency: the magic is registered against the shell
 IPython hands `%load_ext`, and nothing in `visdom` imports IPython. For
-convenience `pip install visdom[notebook]` installs it alongside visdom.
+convenience `python -m pip install "visdom[notebook]"` installs it alongside visdom.
 
 ### Experiments
 

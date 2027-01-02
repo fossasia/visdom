@@ -10,15 +10,19 @@ Python and web clients come bundled with the Python server.
 
 ## Requirements
 
-- **Python** 3.6 or later
+- **Python** 3.12 or later
 - **pip** (comes with Python)
 - A modern web browser (Chrome, Firefox, Safari, Edge)
 
 ## Install from pip
 
 ```bash
-pip install visdom
+python -m pip install visdom
 ```
+
+The default install supports common plots, images, audio files and offline logging.
+For additional features, install [optional dependencies](#optional-dependencies)
+in the environment that runs your Python client.
 
 ## Install from source
 
@@ -47,6 +51,39 @@ pip install visdom
 ```
 
 ## Optional Dependencies
+
+| Feature | Install command |
+| --- | --- |
+| Audio from tensors with SciPy | `python -m pip install "visdom[audio]"` |
+| Network graphs with NetworkX | `python -m pip install "visdom[graph]"` |
+| Embeddings with openTSNE | `python -m pip install "visdom[embeddings]"` |
+| All three plotting extras | `python -m pip install "visdom[full]"` |
+| IPython for notebooks | `python -m pip install "visdom[notebook]"` |
+
+By default, calling a feature with a missing dependency raises an error with
+the install command. Install the extras before starting an unattended run.
+
+To enable installation for one Python client, start it in a foreground terminal.
+
+```python
+from visdom import Visdom
+
+vis = Visdom(prompt_install=True)
+```
+
+If any of the three plotting packages are missing, Visdom asks once at startup.
+
+- **Yes** (`y` or `yes`) allows pip to install a missing package when you first use its feature.
+- **No** (`n` or `no`) asks before each install. Only `y` or `yes` approves that package.
+- **Enter** or any other response leaves installation disabled.
+
+The choice lasts for this client. Installed packages stay in the current Python
+environment and pip may change dependency versions. CI, background jobs, worker
+threads (including `AsyncVisdom`) and noninteractive sessions never prompt or run pip.
+
+**Upgrading?** Run `python -m pip install --upgrade "visdom[full]"` to keep
+the previous default dependencies. Use `visdom[full]` in requirements files
+to include them in fresh environments. The `notebook` extra remains separate.
 
 To save Plotly figures to image files from code (e.g. PNG/SVG) without using the browser download button, install `plotly` and `kaleido`:
 

@@ -17,7 +17,7 @@ from visdom.utils.shared_utils import (
     _resolve_torch_types,
     log_axis_range,
 )
-from visdom import server
+from visdom import _optional, server
 import os
 import os.path
 import requests
@@ -100,75 +100,49 @@ def _get_perplexity(num_entities):
     return min(base, max_perplexity)
 
 
-NO_TSNE_BACKEND = (
-    "In order to use the embeddings feature, you'll "
-    "need to install a backend to support the calculation. "
-    "Currently we support openTSNE "
-    "(https://github.com/pavlin-policar/openTSNE) for "
-    "t-SNE computation, or the bhtsne implementation at "
-    "https://github.com/lvdmaaten/bhtsne/. Install openTSNE via "
-    "pip install openTSNE, or install bhtsne by cloning it into "
-    "the /py/visdom/extra_deps/ directory and running the "
-    "installation steps as listed on that github "
-    "in the created /py/visdom/extra_deps/bhtsne directory."
-)
-
-#: The t-SNE backend, resolved on first use and kept. ``None`` means the
-#: search has not run yet, which is not the same as having run and found
-#: nothing -- that is recorded as a function that raises.
+# Cache only a working backend. The user may install one after declining.
 _tsne_backend = None
 
 
-def _resolve_tsne_backend():
-    """Pick a t-SNE backend, preferring openTSNE over the bundled bhtsne.
-
-    The search used to run at import time, which meant every ``import visdom``
-    paid for openTSNE -- and so for scikit-learn and SciPy underneath it --
-    to support ``embeddings()``, the one call that needs them. Running it here
-    keeps the same preference order and the same error, and charges it to the
-    callers that actually reach for a backend.
-    """
+def _resolve_tsne_backend(install_mode):
+    """Prefer openTSNE and use an existing bhtsne before offering an install."""
     try:
         from openTSNE import TSNE as TSNE_OPEN
     except ImportError:
-        pass
-    else:
+        try:
+            import visdom.extra_deps.bhtsne.bhtsne as bhtsne
+        except ImportError:
+            TSNE_OPEN = _optional.require("embeddings", install_mode).TSNE
+        else:
 
-        def with_opentsne(X):
-            perplexity = _get_perplexity(len(X))
-            tsne = TSNE_OPEN(n_components=2, perplexity=perplexity, verbose=True)
-            Y = tsne.fit(X)
-            return _normalize_tsne(Y)
+            def with_bhtsne(X):
+                perplexity = _get_perplexity(len(X))
+                Y = bhtsne.run_bh_tsne(
+                    X, initial_dims=X.shape[1], perplexity=perplexity, verbose=True
+                )
+                return _normalize_tsne(Y)
 
-        return with_opentsne
+            return with_bhtsne
 
-    try:
-        import visdom.extra_deps.bhtsne.bhtsne as bhtsne
-    except ImportError:
-        pass
-    else:
+    def with_opentsne(X):
+        perplexity = _get_perplexity(len(X))
+        tsne = TSNE_OPEN(n_components=2, perplexity=perplexity, verbose=True)
+        Y = tsne.fit(X)
+        return _normalize_tsne(Y)
 
-        def with_bhtsne(X):
-            perplexity = _get_perplexity(len(X))
-            Y = bhtsne.run_bh_tsne(
-                X, initial_dims=X.shape[1], perplexity=perplexity, verbose=True
-            )
-            return _normalize_tsne(Y)
+    return with_opentsne
 
-        return with_bhtsne
 
-    def without_a_backend(X):
-        raise Exception(NO_TSNE_BACKEND)
-
-    return without_a_backend
+def _get_tsne_backend(install_mode="never"):
+    global _tsne_backend
+    if _tsne_backend is None:
+        _tsne_backend = _resolve_tsne_backend(install_mode)
+    return _tsne_backend
 
 
 def do_tsne(X):
     """Embed ``X`` in two dimensions with whichever backend is installed."""
-    global _tsne_backend
-    if _tsne_backend is None:
-        _tsne_backend = _resolve_tsne_backend()
-    return _tsne_backend(X)
+    return _get_tsne_backend()(X)
 
 
 here = os.path.abspath(os.path.dirname(__file__))
@@ -1974,6 +1948,7 @@ class Visdom(object):
         session_idle_check_interval=SESSION_IDLE_CHECK_INTERVAL,
         ssl_verify=None,
         use_preflight_checks=True,
+        prompt_install=False,
     ):
         parsed_url = urlparse(server)
         if not parsed_url.scheme:
@@ -2087,6 +2062,7 @@ class Visdom(object):
                 )
 
         self.win_data = {}
+        self._install_mode = _optional.choose_install_mode(prompt_install)
         if self.offline:
             self.use_socket = False
             assert (
@@ -3756,6 +3732,8 @@ class Visdom(object):
         _assert_opts(opts)
 
         eid = _url_eid(self.env if env is None else env)
+        # A declined install must not create or replace a pane.
+        _get_tsne_backend(self._install_mode)
         loading_message = {
             "content": {"isLoading": True},
             "type": "embeddings",
@@ -4288,7 +4266,8 @@ class Visdom(object):
             )
 
         if tensor is not None:
-            import scipy.io.wavfile  # type: ignore
+            _optional.require("audio", self._install_mode)
+            from scipy.io import wavfile  # type: ignore
 
             # Non-finite samples (NaN, +/-inf) would make max_val, and the
             # whole scaled tensor, non-finite. Treat them as silence.
@@ -4312,7 +4291,7 @@ class Visdom(object):
             else:
                 tensor = np.int16(work / max_val * 32767)
             with BytesIO() as buffer:
-                scipy.io.wavfile.write(buffer, opts.get("sample_frequency"), tensor)
+                wavfile.write(buffer, opts.get("sample_frequency"), tensor)
                 bytestr = buffer.getvalue()
             mimetype = "wav"
         else:
@@ -7163,10 +7142,7 @@ class Visdom(object):
         """
         opts = {} if opts is None else opts
 
-        try:
-            import networkx as nx
-        except ImportError:
-            raise RuntimeError("networkx must be installed to plot Graph figures")
+        nx = _optional.require("graph", self._install_mode)
 
         input_edges = list(edges)
         directed = opts.get("directed", False)

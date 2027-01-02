@@ -7,6 +7,10 @@ numpy<2.6  # TensorFlow 2.22 fails to import with NumPy 2.6
 av
 tensorflow
 scikit-learn
+# Exercise the optional plotting features in the full test suite.
+networkx
+openTSNE
+scipy
 xgboost
 --extra-index-url https://download.pytorch.org/whl/cpu
 torch
