@@ -57,6 +57,7 @@ from visdom.utils.server_utils import (
     ensure_env_loaded,
     ensure_env_present,
     env_is_deleting,
+    escape_eid,
     extract_eid,
     hold_envs,
     publish_window,
@@ -316,7 +317,9 @@ class ExperimentHparamsHandler(BaseHandler):
         return {
             "query": query if has_query else None,
             "env_ids": (
-                list(dict.fromkeys(env_ids)) if mode in ("env_ids", "both") else None
+                list(dict.fromkeys(escape_eid(env_id) for env_id in env_ids))
+                if mode in ("env_ids", "both")
+                else None
             ),
             "mode": mode,
         }
@@ -570,6 +573,17 @@ class ExperimentHparamsUpdateHandler(BaseHandler):
                     400,
                     reason="window {0!r} has no stored selection; "
                     "pass a query and/or env_ids".format(win),
+                )
+            if isinstance(spec.get("env_ids"), list):
+                spec = dict(
+                    spec,
+                    env_ids=list(
+                        dict.fromkeys(
+                            escape_eid(env_id)
+                            for env_id in spec["env_ids"]
+                            if isinstance(env_id, str)
+                        )
+                    ),
                 )
 
         rebuilt_from = existing.get("contentID")

@@ -31,6 +31,8 @@ event loop stays free while it does.
 import asyncio
 import logging
 
+from visdom.utils.shared_utils import escape_eid
+
 DEFAULT_DEBOUNCE_SECONDS = 0.25
 
 #: Drains started by :func:`_call_later_on_running_loop` that have not finished.
@@ -50,7 +52,7 @@ def _named_env_ids(spec):
     env_ids = spec.get("env_ids")
     if not isinstance(env_ids, (list, tuple, set, frozenset)):
         return ()
-    return [env_id for env_id in env_ids if isinstance(env_id, str)]
+    return [escape_eid(env_id) for env_id in env_ids if isinstance(env_id, str)]
 
 
 def resolve_targets(state, changed):
