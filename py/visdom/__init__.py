@@ -255,6 +255,17 @@ def _is_finite_real(value):
         return True
 
 
+def _has_complex_values(arr):
+    """Return whether ``arr`` holds complex scalars, including object arrays."""
+    if not arr.size:
+        return False
+    if np.iscomplexobj(arr):
+        return True
+    return arr.dtype == object and any(
+        isinstance(val, (complex, np.complexfloating)) for val in arr.flat
+    )
+
+
 def _audio_sample_rate(rate, channels):
     """``rate`` as an int that fits the WAV header of 16-bit audio.
 
@@ -3964,9 +3975,10 @@ class Visdom(object):
         [0, 1] but any finite range is accepted — values outside [0, 1] are
         rescaled via min-max normalization before blending, except for
         nonconstant maps within rounding error of 1. NaN maps to 0;
-        infinite values are clamped to the [0, 1] boundary. The two are
-        blended in Python and sent as a single image, so no frontend changes
-        are required.
+        infinite values are clamped to the [0, 1] boundary. Masked entries in
+        a NumPy masked `heatmap` are excluded from normalization and leave the
+        underlying image pixels untouched. The two are blended in Python and
+        sent as a single image, so no frontend changes are required.
 
         The following `opts` are supported:
 
@@ -3978,10 +3990,24 @@ class Visdom(object):
         - `opts.normalize`: min-max scale the base image (`boolean`; default = `False`)
         """
         opts = {} if opts is None else dict(opts)
+
+        raw_alpha = opts.get("alpha", 0.5)
+        if not (_is_finite_real(raw_alpha) and 0.0 <= raw_alpha <= 1.0):
+            raise ValueError("alpha must be in [0, 1]; got {!r}".format(raw_alpha))
+        alpha = float(raw_alpha)
+
+        colormap = opts.get("colormap", "jet")
+        if colormap is None:
+            colormap = "jet"
+        elif not isstr(colormap):
+            raise ValueError("colormap must be a string; got {!r}".format(colormap))
+
         _title2str(opts)
         _assert_opts(opts)
 
         img = np.asarray(img)
+        if _has_complex_values(img):
+            raise ValueError("img must contain real numeric values")
         if not np.issubdtype(img.dtype, np.floating) and img.dtype != np.uint8:
             img = img.astype(np.float64)
         if np.issubdtype(img.dtype, np.floating):
@@ -4030,16 +4056,38 @@ class Visdom(object):
                 "img must be 2D (H,W) or 3D (C,H,W); got {}D".format(img.ndim)
             )
 
-        # Keep wider floats until rescaling so nearby activations stay distinct.
-        heatmap = np.asarray(heatmap)
-        if heatmap.dtype.kind != "f" or heatmap.dtype.itemsize < 4:
-            heatmap = heatmap.astype(np.float32)
-        if heatmap.shape != (H, W):
+        # Keep wider floats until rescaling so nearby activations stay distinct,
+        # and preserve masked entries so hidden values neither skew normalization
+        # nor tint the underlying pixels.
+        is_masked_heatmap = np.ma.isMaskedArray(heatmap)
+        heatmap_mask = np.ma.getmaskarray(heatmap) if is_masked_heatmap else None
+        raw_heatmap = np.asarray(
+            np.ma.getdata(heatmap) if is_masked_heatmap else heatmap
+        )
+        if raw_heatmap.shape != (H, W):
             raise ValueError(
                 "heatmap shape {} does not match image ({},{})".format(
-                    heatmap.shape, H, W
+                    raw_heatmap.shape, H, W
                 )
             )
+        unmasked_hm = (
+            raw_heatmap[~heatmap_mask] if heatmap_mask is not None else raw_heatmap
+        )
+        if _has_complex_values(unmasked_hm):
+            raise ValueError("heatmap must contain real numeric values")
+        target_dtype = (
+            raw_heatmap.dtype
+            if raw_heatmap.dtype.kind == "f" and raw_heatmap.dtype.itemsize >= 4
+            else np.float32
+        )
+        if heatmap_mask is not None:
+            heatmap = np.full(raw_heatmap.shape, np.nan, dtype=target_dtype)
+            if unmasked_hm.size:
+                heatmap[~heatmap_mask] = unmasked_hm.astype(target_dtype, copy=False)
+        elif raw_heatmap.dtype != target_dtype:
+            heatmap = raw_heatmap.astype(target_dtype)
+        else:
+            heatmap = raw_heatmap
         finite = np.isfinite(heatmap)
         h_min = np.min(heatmap, where=finite, initial=np.inf)
         h_max = np.max(heatmap, where=finite, initial=-np.inf)
@@ -4065,11 +4113,17 @@ class Visdom(object):
         heatmap = np.nan_to_num(heatmap, nan=0.0, posinf=1.0, neginf=0.0)
         np.clip(heatmap, 0.0, 1.0, out=heatmap)
 
-        colormap = opts.get("colormap", "jet")
         try:
+            import matplotlib as _mpl
             import matplotlib.cm as _cm
+            import matplotlib.colors as _mcolors
 
-            cmap = getattr(_cm, colormap, _cm.jet)
+            cmap = getattr(_cm, colormap, None)
+            if not isinstance(cmap, _mcolors.Colormap):
+                colormaps = getattr(_mpl, "colormaps", None)
+                cmap = colormaps.get(colormap) if colormaps is not None else None
+            if not isinstance(cmap, _mcolors.Colormap):
+                cmap = _cm.jet
             heatmap_rgb = (cmap(heatmap)[:, :, :3] * 255).astype(np.uint8)
         except ImportError:
             # fallback: blue -> red gradient
@@ -4078,10 +4132,9 @@ class Visdom(object):
             )
             heatmap_rgb = (heatmap_rgb * 255).astype(np.uint8)
 
-        alpha = float(opts.get("alpha", 0.5))
-        if not 0.0 <= alpha <= 1.0:
-            raise ValueError("alpha must be in [0, 1]; got {}".format(alpha))
         w = (heatmap * alpha)[:, :, np.newaxis].astype(np.float32)
+        if heatmap_mask is not None:
+            w[heatmap_mask] = 0.0
         blended = (
             (
                 (1.0 - w) * img_rgb.astype(np.float32)

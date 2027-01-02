@@ -1091,11 +1091,160 @@ def test_image_heatmap_does_not_mutate_the_callers_opts(capture_send):
             {"opts": {"alpha": 2}},
             r"alpha must be in \[0, 1\]",
         ),
+        (
+            (np.zeros((2, 2), dtype=np.uint8), np.ones((2, 2))),
+            {"opts": {"alpha": -0.1}},
+            r"alpha must be in \[0, 1\]",
+        ),
+        (
+            (np.zeros((2, 2), dtype=np.uint8), np.ones((2, 2))),
+            {"opts": {"alpha": float("nan")}},
+            r"alpha must be in \[0, 1\]",
+        ),
+        (
+            (np.zeros((2, 2), dtype=np.uint8), np.ones((2, 2))),
+            {"opts": {"alpha": True}},
+            r"alpha must be in \[0, 1\]",
+        ),
+        (
+            (np.zeros((2, 2), dtype=np.uint8), np.ones((2, 2))),
+            {"opts": {"alpha": None}},
+            r"alpha must be in \[0, 1\]",
+        ),
+        (
+            (np.zeros((2, 2), dtype=np.uint8), np.ones((2, 2))),
+            {"opts": {"alpha": "0.5"}},
+            r"alpha must be in \[0, 1\]",
+        ),
+        (
+            (np.zeros((2, 2), dtype=np.uint8), np.ones((2, 2))),
+            {"opts": {"alpha": 1 + 0j}},
+            r"alpha must be in \[0, 1\]",
+        ),
+        (
+            (np.zeros((2, 2), dtype=np.uint8), np.ones((2, 2))),
+            {"opts": {"alpha": 10**309}},
+            r"alpha must be in \[0, 1\]",
+        ),
+        (
+            (np.zeros((2, 2), dtype=np.uint8), np.ones((2, 2))),
+            {"opts": {"colormap": 0}},
+            "colormap must be a string",
+        ),
+        (
+            (np.zeros((2, 2), dtype=np.uint8), np.ones((2, 2))),
+            {"opts": {"colormap": 1}},
+            "colormap must be a string",
+        ),
+        (
+            (np.zeros((2, 2), dtype=np.uint8), np.ones((2, 2))),
+            {"opts": {"colormap": []}},
+            "colormap must be a string",
+        ),
+        (
+            (np.zeros((2, 2), dtype=np.uint8), np.array([[1 + 2j, 0], [0, 1]])),
+            {},
+            "heatmap must contain real numeric values",
+        ),
+        (
+            (
+                np.zeros((2, 2), dtype=np.uint8),
+                np.array([[1 + 0j, 0], [0, 1]], dtype=object),
+            ),
+            {},
+            "heatmap must contain real numeric values",
+        ),
+        (
+            (np.array([[1 + 2j, 0], [0, 1]]), np.ones((2, 2))),
+            {},
+            "img must contain real numeric values",
+        ),
+        (
+            (
+                np.array([[1 + 0j, 0], [0, 1]], dtype=object),
+                np.ones((2, 2)),
+            ),
+            {},
+            "img must contain real numeric values",
+        ),
     ],
 )
 def test_image_heatmap_rejects_malformed_input(offline_client, args, kwargs, message):
     with pytest.raises(ValueError, match=message):
         offline_client.image_heatmap(*args, **kwargs)
+
+
+def test_image_heatmap_excludes_masked_entries_and_leaves_pixels_untouched(
+    capture_send,
+):
+    """Hidden values neither skew normalization nor tint masked pixels."""
+    base = np.full((2, 2), 200, dtype=np.uint8)
+    hm_data = np.array([[0.0, 9999.0], [10.0, 20.0]])
+    hm = np.ma.array(hm_data, mask=[[False, True], [False, False]])
+    unmasked_only = np.array([[0.0, 0.0], [10.0, 20.0]])
+
+    with patch.dict(sys.modules, {"matplotlib": None}):
+        masked_sent = capture_send(
+            lambda v: v.image_heatmap(base, hm, opts=dict(alpha=0.5))
+        )
+        ref_sent = capture_send(
+            lambda v: v.image_heatmap(base, unmasked_only, opts=dict(alpha=0.5))
+        )
+
+    _, masked_pixels = decode(masked_sent)
+    _, ref_pixels = decode(ref_sent)
+    assert masked_pixels[0, 1].tolist() == [200, 200, 200]
+    assert masked_pixels[1, 0].tolist() == ref_pixels[1, 0].tolist()
+    assert masked_pixels[1, 1].tolist() == ref_pixels[1, 1].tolist()
+
+
+def test_image_heatmap_accepts_all_masked_heatmap_and_masked_object_sentinel(
+    capture_send,
+):
+    base = np.full((2, 2), 120, dtype=np.uint8)
+    all_masked = np.ma.array(
+        np.array([[10.0, 20.0], [30.0, 40.0]]), mask=np.ones((2, 2), dtype=bool)
+    )
+    obj_masked = np.ma.array(
+        np.array([["hidden", 0.0], [1.0, 1.0]], dtype=object),
+        mask=[[True, False], [False, False]],
+    )
+
+    for hm in (all_masked, obj_masked):
+        sent = capture_send(
+            lambda v, h=hm: v.image_heatmap(base, h, opts=dict(alpha=1))
+        )
+        _, pixels = decode(sent)
+        assert pixels[0, 0].tolist() == [120, 120, 120]
+
+
+@pytest.mark.filterwarnings("ignore:the matrix subclass:PendingDeprecationWarning")
+@pytest.mark.parametrize(
+    "mask",
+    [False, [[False, True], [False, False]]],
+)
+def test_image_heatmap_accepts_masked_matrix_backing_data(capture_send, mask):
+    base = np.full((2, 2), 180, dtype=np.uint8)
+    raw = [[0.0, 1.0], [2.0, 3.0]]
+    hm_matrix = np.ma.array(np.asmatrix(raw), mask=mask)
+    hm_ndarray = np.ma.array(np.array(raw), mask=mask)
+
+    mat_sent = capture_send(lambda v: v.image_heatmap(base, hm_matrix))
+    arr_sent = capture_send(lambda v: v.image_heatmap(base, hm_ndarray))
+    assert decode(mat_sent)[1].tolist() == decode(arr_sent)[1].tolist()
+
+
+@pytest.mark.parametrize(
+    "colormap", [None, "ScalarMappable", "cmaps_listed", "__name__"]
+)
+def test_image_heatmap_handles_none_and_non_colormap_attributes(capture_send, colormap):
+    base = np.zeros((2, 2), dtype=np.uint8)
+    hm = np.array([[0.0, 0.5], [0.5, 1.0]])
+    default_sent = capture_send(lambda v: v.image_heatmap(base, hm))
+    fallback_sent = capture_send(
+        lambda v: v.image_heatmap(base, hm, opts=dict(colormap=colormap))
+    )
+    assert decode(fallback_sent)[1].tolist() == decode(default_sent)[1].tolist()
 
 
 # ---------------------------------------------- image_select / the slider ----
