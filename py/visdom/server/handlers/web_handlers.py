@@ -73,6 +73,7 @@ from visdom.utils.server_utils import (
     push_deleted_many_off_loop,
     forget_closed_panes,
     notify,
+    normalize_win_id,
     send_to_sources,
     LazyEnvData,
     check_max_points,
@@ -1362,7 +1363,7 @@ class UpdateHandler(BaseHandler):
 
     @staticmethod
     def validate_request(args):
-        _validated_win(args, required=True)
+        win = _validated_win(args, required=True)
         if "data" not in args and args.get("append"):
             raise tornado.web.HTTPError(400, reason="missing required field: data")
         if "data" not in args and "layout" not in args and "opts" not in args:
@@ -1393,11 +1394,13 @@ class UpdateHandler(BaseHandler):
             raise tornado.web.HTTPError(400, reason="layout_create must be an object")
         if not isinstance(args.get("opts_create", {}), dict):
             raise tornado.web.HTTPError(400, reason="opts_create must be an object")
+        return win
 
     @staticmethod
     def wrap_func(handler, args):
-        UpdateHandler.validate_request(args)
-        win = args["win"]
+        win = UpdateHandler.validate_request(args)
+        if win is not None:
+            args = dict(args, win=win)
         eid = _validated_eid(args)
         env_exists = eid in handler.state
         win_exists = env_exists and win in handler.state[eid]["jsons"]
@@ -1982,12 +1985,11 @@ def _validated_win(args, required):
         raise tornado.web.HTTPError(400, reason="missing required field: win")
     win = args.get("win")
     try:
-        hash(win)
-    except TypeError as error:
+        return normalize_win_id(win)
+    except ValueError as error:
         raise tornado.web.HTTPError(
             400, reason="invalid required field: win"
         ) from error
-    return win
 
 
 class SaveHandler(BaseHandler):

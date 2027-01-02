@@ -921,6 +921,20 @@ def extract_eid(args):
     return escape_eid(eid)
 
 
+def normalize_win_id(win):
+    """Normalize a window id to ``str`` (matching ``window()``), or keep ``None``.
+
+    Only ``None``, ``str``, and non-boolean ``int`` ids are accepted so that
+    scalars like ``bool`` (``True`` -> ``"True"``) or ``float`` (``42.0`` ->
+    ``"42.0"``) cannot silently diverge from ``42`` (``"42"``).
+    """
+    if win is None or isinstance(win, str):
+        return win
+    if isinstance(win, int) and not isinstance(win, bool):
+        return str(win)
+    raise ValueError("invalid window id")
+
+
 def is_legend(value):
     """Whether ``value`` is a legend ``update_window`` applies: a list of names.
 
