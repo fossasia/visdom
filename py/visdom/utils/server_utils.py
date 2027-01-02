@@ -605,6 +605,24 @@ class EnvDeleteWatch:
     def __init__(self, deleted=False):
         self.deleted = deleted
 
+    def note_delete(self, eid):
+        self.deleted = True
+
+
+_ALL_ENVIRONMENTS = object()
+
+
+@contextlib.contextmanager
+def _watch_deletes(handler, key, notify):
+    watches = handler.env_delete_watches.setdefault(key, [])
+    watches.append(notify)
+    try:
+        yield
+    finally:
+        watches.remove(notify)
+        if not watches:
+            del handler.env_delete_watches[key]
+
 
 @contextlib.contextmanager
 def watch_env_deletes(handler, eid):
@@ -616,15 +634,16 @@ def watch_env_deletes(handler, eid):
     holder looks.
     """
     watch = EnvDeleteWatch(env_is_deleting(handler, eid))
-    handler.env_delete_watches.setdefault(eid, []).append(watch)
-    try:
+    with _watch_deletes(handler, eid, watch.note_delete):
         yield watch
-    finally:
-        watches = handler.env_delete_watches.get(eid)
-        if watches is not None and watch in watches:
-            watches.remove(watch)
-            if not watches:
-                handler.env_delete_watches.pop(eid, None)
+
+
+@contextlib.contextmanager
+def watch_env_list_deletes(handler):
+    """Collect IDs whose deletion overlaps a directory listing."""
+    deleted = set(handler.deleting_envs)
+    with _watch_deletes(handler, _ALL_ENVIRONMENTS, deleted.add):
+        yield deleted
 
 
 def _note_env_deleting(handler, eid):
@@ -632,8 +651,9 @@ def _note_env_deleting(handler, eid):
     handler.deleting_envs[eid] = handler.deleting_envs.get(eid, 0) + 1
     # tell everyone holding this env off the loop, before the delete settles
     # and the record above is dropped again.
-    for watch in handler.env_delete_watches.get(eid, ()):
-        watch.deleted = True
+    for key in (eid, _ALL_ENVIRONMENTS):
+        for notify in handler.env_delete_watches.get(key, ()):
+            notify(eid)
 
 
 def _note_env_deleted(handler, eid):
@@ -823,7 +843,7 @@ def count_deleted_off_loop(handler, eid):
     return run_on_storage_executor(handler, count_deleted, handler.storage, eid)
 
 
-def save_layouts_off_loop(handler):
+def save_layouts_off_loop(handler, layouts=None):
     """Persist the app's layouts off the loop, snapshotting them first.
 
     The blob is read here, on the loop, and travels to the worker as an
@@ -831,7 +851,8 @@ def save_layouts_off_loop(handler):
     saves landing in the order the disk happened to finish them.
     """
     state = handler.server_state
-    return run_on_storage_executor(handler, state.save_layouts, state.get_layouts())
+    snapshot = state.get_layouts() if layouts is None else layouts
+    return run_on_storage_executor(handler, state.save_layouts, snapshot)
 
 
 def _log_storage_failure(future):
