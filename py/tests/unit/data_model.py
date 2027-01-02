@@ -16,6 +16,7 @@ import copy
 import errno
 import hashlib
 import json
+import logging
 import os
 import sys
 
@@ -251,12 +252,10 @@ def test_load_layouts_missing_returns_empty(store):
 
 @pytest.fixture
 def cp1252_default(monkeypatch):
-    """Make ``open`` default to cp1252 in the store, as it does on Windows."""
-
-    def windows_open(path, mode="r"):
-        return open(path, mode, encoding="cp1252")
-
-    monkeypatch.setattr(json_store_module, "open", windows_open, raising=False)
+    """Use the default layout encoding of a cp1252 Windows installation."""
+    monkeypatch.setattr(
+        json_store_module.locale, "getpreferredencoding", lambda _: "cp1252"
+    )
 
 
 @pytest.mark.parametrize("eid", ["\u03bb=0.1", "\u8bad\u7ec3", "run \U0001f680"])
@@ -279,6 +278,247 @@ def test_load_layouts_reads_a_file_with_unescaped_names(
     with open(os.path.join(env_path, "view", "layouts.json"), "wb") as fn:
         fn.write(blob.encode("cp1252"))
     assert store.load_layouts() == blob
+
+
+def test_load_layouts_invalid_utf8_is_ignored(store, env_path, caplog, cp1252_default):
+    """Undecodable layout bytes must not stop the server from starting."""
+
+    os.mkdir(os.path.join(env_path, "view"))
+    layout_path = os.path.join(env_path, "view", "layouts.json")
+    with open(layout_path, "wb") as fn:
+        fn.write(b"\x81\x8d not utf-8")
+    with caplog.at_level("WARNING", logger="visdom"):
+        assert store.load_layouts() == ""
+    assert "Could not decode saved layouts" in caplog.text
+    with open(layout_path, "rb") as fn:
+        assert fn.read() == b"\x81\x8d not utf-8"
+    store.save_layouts("[]")
+    with open(layout_path + ".corrupt", "rb") as fn:
+        assert fn.read() == b"\x81\x8d not utf-8"
+    assert store.load_layouts() == "[]"
+
+
+def test_load_layouts_reads_cp1252_data_under_utf8_default(
+    store, env_path, caplog, monkeypatch
+):
+    """Valid data saved in another encoding is read, not marked corrupt."""
+
+    monkeypatch.setattr(
+        json_store_module.locale, "getpreferredencoding", lambda _: "utf-8"
+    )
+    os.mkdir(os.path.join(env_path, "view"))
+    layout_path = os.path.join(env_path, "view", "layouts.json")
+    blob = json.dumps({"caf\u00e9": {"view A": {}}}, ensure_ascii=False)
+    with open(layout_path, "wb") as fn:
+        fn.write(blob.encode("cp1252"))
+    with caplog.at_level("WARNING", logger="visdom"):
+        assert store.load_layouts() == blob
+    assert os.path.exists(layout_path)
+    assert not os.path.exists(layout_path + ".corrupt")
+
+
+def test_load_layouts_directory_is_ignored(store, env_path, caplog):
+    """A directory where the layouts file belongs is skipped, not fatal."""
+    os.mkdir(os.path.join(env_path, "view"))
+    os.mkdir(os.path.join(env_path, "view", "layouts.json"))
+    with caplog.at_level("WARNING", logger="visdom"):
+        assert store.load_layouts() == ""
+    assert "is not a regular file" in caplog.text
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires POSIX FIFOs")
+def test_load_layouts_rejects_a_fifo_swapped_in_before_open(
+    store, env_path, monkeypatch
+):
+    store.save_layouts("[]")
+    layout_path = os.path.join(env_path, "view", "layouts.json")
+    real_open = os.open
+
+    def swap_before_open(path, flags):
+        assert flags & os.O_NONBLOCK
+        os.remove(path)
+        os.mkfifo(path)
+        return real_open(path, flags)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", swap_before_open)
+        assert store.load_layouts() == ""
+    assert os.path.exists(layout_path)
+
+
+def test_save_layouts_keeps_every_corrupt_file(store, env_path, cp1252_default):
+    """A second bad file must not overwrite the first corruption backup."""
+
+    os.mkdir(os.path.join(env_path, "view"))
+    layout_path = os.path.join(env_path, "view", "layouts.json")
+    with open(layout_path, "wb") as fn:
+        fn.write(b"\x81 first")
+    assert store.load_layouts() == ""
+    store.save_layouts("[]")
+    with open(layout_path, "wb") as fn:
+        fn.write(b"\x81 second")
+    assert store.load_layouts() == ""
+    store.save_layouts("[]")
+    with open(layout_path + ".corrupt", "rb") as fn:
+        assert fn.read() == b"\x81 first"
+    with open(layout_path + ".corrupt.1", "rb") as fn:
+        assert fn.read() == b"\x81 second"
+
+
+def test_load_layouts_fallback_text_must_be_json(
+    store, env_path, caplog, cp1252_default
+):
+    """Bytes that decode as cp1252 but are not layout JSON still get backed up."""
+
+    os.mkdir(os.path.join(env_path, "view"))
+    layout_path = os.path.join(env_path, "view", "layouts.json")
+    with open(layout_path, "wb") as fn:
+        fn.write(b"not layout json \x93")
+    with caplog.at_level("WARNING", logger="visdom"):
+        assert store.load_layouts() == ""
+    store.save_layouts("[]")
+    with open(layout_path + ".corrupt", "rb") as fn:
+        assert fn.read() == b"not layout json \x93"
+
+
+def test_save_layouts_keeps_views_it_could_not_read(
+    store, env_path, caplog, monkeypatch
+):
+    """A transient read failure must not let the next save drop the saved views."""
+    os.mkdir(os.path.join(env_path, "view"))
+    layout_path = os.path.join(env_path, "view", "layouts.json")
+    original = b'{"main": {"view A": {}}}'
+    with open(layout_path, "wb") as fn:
+        fn.write(original)
+
+    real_open = open
+
+    def failing_open(path, mode="r", *args, **kwargs):
+        if os.fspath(path) == layout_path:
+            raise PermissionError(errno.EACCES, "Permission denied", path)
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(json_store_module, "open", failing_open, raising=False)
+    with caplog.at_level("WARNING", logger="visdom"):
+        assert store.load_layouts() == ""
+    monkeypatch.setattr(json_store_module, "open", real_open, raising=False)
+    store.save_layouts('{"main": {"view B": {}}}')
+    with open(layout_path + ".unreadable", "rb") as fn:
+        assert fn.read() == original
+    with open(layout_path) as fn:
+        assert fn.read() == '{"main": {"view B": {}}}'
+
+
+def test_failed_save_preserves_views_through_a_retry(store, env_path, monkeypatch):
+    """A failed save leaves the original available across a retry or restart."""
+    os.mkdir(os.path.join(env_path, "view"))
+    layout_path = os.path.join(env_path, "view", "layouts.json")
+    original = b'{"main": {"view A": {}}}'
+    with open(layout_path, "wb") as fn:
+        fn.write(original)
+
+    real_open = open
+
+    def failing_open(path, mode="r", *args, **kwargs):
+        if os.fspath(path) == layout_path:
+            raise PermissionError(errno.EACCES, "Permission denied", path)
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(json_store_module, "open", failing_open, raising=False)
+    assert store.load_layouts() == ""
+    monkeypatch.setattr(json_store_module, "open", real_open, raising=False)
+
+    def broken_write(self, path, text):
+        raise OSError(errno.ENOSPC, "No space left on device", path)
+
+    monkeypatch.setattr(type(store), "_atomic_write", broken_write)
+    with pytest.raises(OSError):
+        store.save_layouts('{"main": {"view B": {}}}')
+    with open(layout_path, "rb") as fn:
+        assert fn.read() == original
+    assert JSONStore(env_path).load_layouts() == original.decode()
+    with open(layout_path + ".unreadable", "rb") as fn:
+        assert fn.read() == original
+    monkeypatch.undo()
+    monkeypatch.setattr(json_store_module, "open", real_open, raising=False)
+    store.save_layouts('{"main": {"view B": {}}}')
+    with open(layout_path + ".unreadable", "rb") as fn:
+        assert fn.read() == original
+    assert not os.path.exists(layout_path + ".unreadable.1")
+    with open(layout_path) as fn:
+        assert fn.read() == '{"main": {"view B": {}}}'
+    store.save_layouts('{"main": {"view C": {}}}')
+    assert not os.path.exists(layout_path + ".unreadable.1")
+
+
+def test_failed_layout_backup_leaves_the_original_in_place(
+    store, env_path, monkeypatch
+):
+    store.save_layouts("[]")
+    layout_path = os.path.join(env_path, "view", "layouts.json")
+    original = b"not layout json"
+    with open(layout_path, "wb") as fn:
+        fn.write(original)
+
+    assert store.load_layouts() == ""
+    with monkeypatch.context() as patch:
+
+        def deny_backup(source, target):
+            raise PermissionError(errno.EACCES, "Permission denied", target)
+
+        patch.setattr(os, "link", deny_backup)
+        with pytest.raises(PermissionError):
+            store.save_layouts("[]")
+    with open(layout_path, "rb") as fn:
+        assert fn.read() == original
+
+    store.save_layouts("[]")
+    with open(layout_path + ".corrupt", "rb") as fn:
+        assert fn.read() == original
+
+
+def test_layout_backup_can_copy_when_links_are_unavailable(
+    store, env_path, monkeypatch
+):
+    store.save_layouts("[]")
+    layout_path = os.path.join(env_path, "view", "layouts.json")
+    original = b"not layout json"
+    with open(layout_path, "wb") as fn:
+        fn.write(original)
+
+    def link_unavailable(source, target):
+        raise OSError(errno.ENOTSUP, "Unsupported", target)
+
+    monkeypatch.setattr(os, "link", link_unavailable)
+    assert store.load_layouts() == ""
+    store.save_layouts("[]")
+    with open(layout_path + ".corrupt", "rb") as fn:
+        assert fn.read() == original
+    assert store.load_layouts() == "[]"
+
+
+def test_readonly_load_leaves_corrupt_layouts_untouched(env_path):
+    view_dir = os.path.join(env_path, "view")
+    os.mkdir(view_dir)
+    layout_path = os.path.join(view_dir, "layouts.json")
+    original = b"not layout json"
+    with open(layout_path, "wb") as fn:
+        fn.write(original)
+
+    store = JSONStore(env_path, readonly=True)
+    assert store.load_layouts() == ""
+    store.save_layouts("[]")
+
+    assert os.listdir(view_dir) == ["layouts.json"]
+    with open(layout_path, "rb") as fn:
+        assert fn.read() == original
+
+
+def test_load_layouts_missing_is_silent(store, caplog):
+    """A missing layouts file is normal and must not log a warning."""
+    with caplog.at_level("WARNING", logger="visdom"):
+        assert store.load_layouts() == ""
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
 def test_undo_round_trip(store):

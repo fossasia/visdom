@@ -11,9 +11,12 @@ import copy
 import errno
 import hashlib
 import json
+import locale
 import logging
 import os
 import re
+import shutil
+import stat
 import threading
 import time
 
@@ -152,6 +155,7 @@ class JSONStore(DataStore):
         nothing, and reads leave a damaged env file where it is.
         """
         self.env_path = env_path
+        self._layouts_backup_suffix = None
         self.readonly = readonly
         # Parsed metadata per env file, keyed by the file's stat identity, in
         # least-recently-used order: dicts keep insertion order, a hit moves its
@@ -759,16 +763,128 @@ class JSONStore(DataStore):
         layout_path = self._layout_path()
         ensure_dir_exists(os.path.dirname(layout_path))
         escaped = NON_ASCII_RE.sub(lambda char: json.dumps(char[0])[1:-1], layouts)
+        if self._layouts_backup_suffix is not None:
+            self._stash_unreadable_layouts(layout_path)
         self._atomic_write(layout_path, escaped)
+        self._layouts_backup_suffix = None
+
+    def _stash_unreadable_layouts(self, layout_path):
+        """Preserve the old file under an unused name before replacing it."""
+        try:
+            if not stat.S_ISREG(os.stat(layout_path).st_mode):
+                raise OSError(
+                    errno.EINVAL,
+                    "saved layouts path is not a regular file",
+                    layout_path,
+                )
+        except FileNotFoundError:
+            return
+        suffix = self._layouts_backup_suffix
+        base = f"{layout_path}.{suffix}"
+        index = 0
+        while True:
+            aside = f"{base}.{index}" if index else base
+            try:
+                self._backup_layout(layout_path, aside)
+            except FileExistsError:
+                # A previous write may have failed after linking this file.
+                try:
+                    saved = os.lstat(aside)
+                    if stat.S_ISREG(saved.st_mode) and os.path.samestat(
+                        os.lstat(layout_path), saved
+                    ):
+                        return
+                except FileNotFoundError:
+                    pass
+                index += 1
+                continue
+            except FileNotFoundError:
+                return
+            break
+        logging.warning("Preserved saved layouts from %s in %s", layout_path, aside)
+
+    def _backup_layout(self, layout_path, aside):
+        if not os.path.islink(layout_path):
+            try:
+                os.link(layout_path, aside)
+                return
+            except OSError as error:
+                if error.errno not in (
+                    errno.EPERM,
+                    errno.ENOSYS,
+                    errno.ENOTSUP,
+                    errno.EXDEV,
+                ) and getattr(error, "winerror", None) not in (1, 50):
+                    raise
+
+        # Copy the contents of symlinks and files on systems without hard links.
+        # Exclusive creation avoids overwriting a previous backup.
+        with open(layout_path, "rb", opener=self._open_regular_layout) as source:
+            backup = open(aside, "xb")
+            try:
+                with backup:
+                    shutil.copyfileobj(source, backup)
+            except OSError:
+                try:
+                    os.remove(aside)
+                except OSError:
+                    logging.warning(
+                        "Could not remove incomplete layout backup %s", aside
+                    )
+                raise
+
+    @staticmethod
+    def _open_regular_layout(path, flags):
+        """Reject special files, including a FIFO swapped in before open."""
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            raise OSError(
+                errno.EINVAL, "saved layouts path is not a regular file", path
+            )
+        fd = os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(
+                    errno.EINVAL, "saved layouts path is not a regular file", path
+                )
+        except OSError:
+            os.close(fd)
+            raise
+        return fd
 
     def load_layouts(self):
-        """Read the saved-views layout string; return ``""`` if none is stored."""
+        """Read the saved-views layout string; return ``""`` if none is stored.
+
+        Read the file once and try the default encoding, UTF-8 and cp1252
+        against the same bytes. A failed read leaves the file on disk and
+        requires a backup before a subsequent save can replace it.
+        """
         if self.env_path is None:
             return ""
         layout_path = self._layout_path()
-        if os.path.isfile(layout_path):
-            with open(layout_path, "r") as fn:
-                return fn.read()
+        try:
+            with open(layout_path, "rb", opener=self._open_regular_layout) as fn:
+                data = fn.read()
+        except (FileNotFoundError, NotADirectoryError):
+            return ""
+        except OSError as error:
+            logging.warning(
+                "Could not read saved layouts from %s: %s", layout_path, error
+            )
+            self._layouts_backup_suffix = "unreadable"
+            return ""
+
+        if not data:
+            return ""
+        for encoding in (locale.getpreferredencoding(False), "utf-8", "cp1252"):
+            try:
+                text = data.decode(encoding)
+                json.loads(text)
+            except (ValueError, LookupError, RecursionError):
+                continue
+            return text.replace("\r\n", "\n").replace("\r", "\n")
+
+        self._layouts_backup_suffix = "corrupt"
+        logging.warning("Could not decode saved layouts in %s", layout_path)
         return ""
 
     def _undo_paths(self, eid):
