@@ -339,7 +339,10 @@ paths:
               type: object
               properties:
                 view: {type: string, enum: [summary]}
-                eid: {type: [string, "null"]}
+                eid:
+                  description: >
+                    Full reads convert non-null IDs to strings. Summary reads
+                    require string IDs. Omit `eid` or pass `null` to list environments.
                 win: {type: [string, "null"]}
                 trace_index: {type: [integer, "null"], minimum: 0}
                 offset: {type: integer, minimum: 0}
@@ -348,6 +351,8 @@ paths:
                 required: [view]
                 properties: {view: {const: summary}}
               then:
+                properties:
+                  eid: {type: [string, "null"]}
                 allOf:
                   - if:
                       required: [win]
@@ -603,23 +608,22 @@ paths:
                     Null or any value above 1000 applies a limit of 1000.
                     The response reports the applied limit and the uncapped total.
                 offset:
-                  type: integer
+                  type: [integer, "null"]
                   minimum: 0
                   maximum: 10000
                   default: 0
                   description: >
-                    Number of matches to skip before the returned page.
-                    `offset` + `limit` must not exceed 10000: a deep page is
-                    found by ranking everything above it, so its cost is its
-                    depth. Unlike `limit` this is rejected rather than coerced,
-                    since a changed `offset` would silently return a different
-                    page. Read past the window by narrowing `query`.
+                    Number of matches to skip. The full view treats `null` as zero.
+                    Summary mode requires an integer when supplied.
+                    The server rejects pages where `offset` plus the applied
+                    `limit` exceeds 10000. Narrow `query` to stay within this window.
               if:
                 required: [view]
                 properties: {view: {const: summary}}
               then:
                 properties:
                   limit: {type: integer, minimum: 1, maximum: 50, default: 20}
+                  offset: {type: integer}
               else:
                 properties:
                   limit: {type: [integer, "null"], minimum: 0, default: 100}
