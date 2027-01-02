@@ -339,6 +339,75 @@ test.describe('Test Export Env as HTML', () => {
       expect(result.pwned).toBe(false);
     });
 
+  test('exported page drops CRLF-escaped CSS, image-set, src() and SVG data URLs',
+    async ({ page, context }) => {
+      const { html, exported } = await openExport(page, context, 'image_svg');
+      // A CRLF after a hex escape is a single newline to the CSS parser, so
+      // u\72<CRLF>l( is url( and @\69<CRLF>mport is @import.
+      const crlf = '&#13;&#10;';
+      const payload =
+        '<div style="background-image:u\\72' + crlf +
+        'l(https://evil.example/crlf.png)">crlf-style</div>' +
+        '<svg viewBox="0 0 10 10" height="40" width="40">' +
+        '<style>@\\69' + crlf + 'mport "https://evil.example/crlf.css";</style>' +
+        '<style>rect{background-image:u\\72' + crlf +
+        'l(https://evil.example/crlf-bg.png)}</style>' +
+        '<style>rect{fill:url(data:image/svg+xml,%3Csvg%2F%3E)}</style>' +
+        '<rect width="4" height="4"' +
+        ' cursor=\'image-set("https://evil.example/c.cur" 1x), auto\'></rect>' +
+        '<rect width="4" height="4"' +
+        ' style="background:src(&#39;https://evil.example/s.png&#39;)"></rect>' +
+        '<defs><path id="p" d="M0,10 L100,10"></path></defs>' +
+        '<text><textPath href="#p">hello</textPath></text>' +
+        '<filter id="fl"><feFlood flood-color="red"></feFlood>' +
+        '<feComposite operator="in"></feComposite>' +
+        '<feDropShadow dx="1"></feDropShadow>' +
+        '<feConvolveMatrix kernelMatrix="1"></feConvolveMatrix></filter>' +
+        '<rect width="4" height="4" filter="url(#fl)"></rect></svg>' +
+        '<div style="background:url(data:image/svg+xml,%3Csvg%2F%3E)">' +
+        'svg-data</div>' +
+        '<div style="background:url(data:image/png;base64,iVBORw0KGgo=)">' +
+        'png-data</div>';
+
+      await exported.setContent(withPaneContent(html, payload), {
+        waitUntil: 'domcontentloaded',
+      });
+      await exported.waitForSelector('.pc');
+
+      const result = await exported.evaluate(() => {
+        const pane = document.querySelector('.pc');
+        const path = pane.querySelector('textPath');
+        const flood = pane.querySelector('feFlood');
+        const composite = pane.querySelector('feComposite');
+        const shadow = pane.querySelector('feDropShadow');
+        const matrix = pane.querySelector('feConvolveMatrix');
+        return {
+          textPathHref: path && path.getAttribute('href'),
+          textPathText: path && path.textContent,
+          floodColor: flood && flood.getAttribute('flood-color'),
+          compositeOperator: composite && composite.getAttribute('operator'),
+          shadowDx: shadow && shadow.getAttribute('dx'),
+          kernel: matrix && matrix.getAttribute('kernelmatrix'),
+          html: pane.innerHTML,
+        };
+      });
+
+      // Every escape and fetch function named in the discussion is gone.
+      expect(result.html).not.toContain('evil.example');
+      expect(result.html).not.toContain('image-set');
+      expect(result.html).not.toContain('data:image/svg+xml');
+      // A raster data URL in CSS still works, and the pane text survives.
+      expect(result.html).toContain('data:image/png;base64,iVBORw0KGgo=');
+      expect(result.html).toContain('crlf-style');
+      // SVG text paths and the filter primitives keep their settings.
+      expect(result.textPathHref).toBe('#p');
+      expect(result.textPathText).toBe('hello');
+      expect(result.floodColor).toBe('red');
+      expect(result.compositeOperator).toBe('in');
+      expect(result.shadowDx).toBe('1');
+      expect(result.kernel).toBe('1');
+    });
+
   test('shows toast notification when all panes are closed before export', async ({
     page,
   }) => {

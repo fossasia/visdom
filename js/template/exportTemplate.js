@@ -28,7 +28,12 @@ function sanitizeHtml(html) {
     'polygon', 'text', 'tspan', 'defs', 'lineargradient', 'radialgradient',
     'stop', 'clippath', 'mask', 'symbol', 'marker', 'pattern', 'image', 'title',
     'desc', 'use', 'filter', 'fegaussianblur', 'feoffset', 'femerge',
-    'femergenode', 'fecolormatrix', 'feblend', 'foreignobject'
+    'femergenode', 'fecolormatrix', 'feblend', 'foreignobject', 'textpath',
+    'feflood', 'fecomposite', 'fedropshadow', 'feconvolvematrix',
+    'fedisplacementmap', 'feturbulence', 'fediffuselighting',
+    'fespecularlighting', 'femorphology', 'fetile', 'fecomponenttransfer',
+    'fefuncr', 'fefuncg', 'fefuncb', 'fefunca', 'fedistantlight',
+    'fepointlight', 'fespotlight'
   ];
   // foreignObject is parsed but dropped again below: it carries HTML inside
   // SVG and is a known sanitizer bypass, so it is only listed to keep the
@@ -147,11 +152,15 @@ function sanitizeHtml(html) {
     return name === 'data' && safeData(url, tag);
   };
   // CSS escapes hide the words checked below: `@\69 mport` is `@import` to
-  // the browser. Decode them first, then test the decoded text.
+  // the browser. Decode them first, then test the decoded text. A newline is
+  // preprocessed before escapes are read (CSS Syntax 3, 3.3), so `\72\r\n`
+  // consumes the whole CRLF and leaves no stray `\n` behind.
   const decodeCss = function (css) {
-    return css.replace(/\\([0-9a-fA-F]{1,6}\s?|[\s\S])/g, function (m, body) {
+    const text = String(css).replace(/\r\n|[\r\f]/g, '\n');
+    const escape = /\\([0-9a-fA-F]{1,6}[ \t\n]?|[\s\S])/g;
+    return text.replace(escape, function (m, body) {
       if (!/^[0-9a-fA-F]/.test(body)) return body;
-      const code = parseInt(body.replace(/\s+$/, ''), 16);
+      const code = parseInt(body.replace(/[ \t\n]+$/, ''), 16);
       if (!code || code > 0x10ffff) return '\ufffd';
       try {
         return String.fromCodePoint(code);
@@ -160,17 +169,34 @@ function sanitizeHtml(html) {
       }
     });
   };
+  // A CSS url() may only name a local fragment or an inline raster image. An
+  // SVG data URL is markup that can carry script, so it is refused here the
+  // same way it is refused on an img or an SVG image element.
+  const safeCssUrl = function (entry) {
+    const value = entry.replace(/^url\s*\(\s*['"]?/i, '').replace(/^['"]/, '');
+    if (value.charAt(0) === '#') return true;
+    if (!/^data:/i.test(value)) return false;
+    const head = value.slice(5);
+    const comma = head.indexOf(',');
+    const mime = (comma === -1 ? head : head.slice(0, comma))
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+    if (refusedMime[mime]) return false;
+    return mime.indexOf('image/') === 0;
+  };
   // CSS may not fetch anything except an inline image or a local fragment.
   const safeCss = function (value) {
     const css = decodeCss(String(value));
     if (/@import/i.test(css) || /expression\s*\(/i.test(css)) return false;
     if (/behavior\s*:|-moz-binding/i.test(css)) return false;
-    if (/image-set\s*\(/i.test(css)) return false;
+    // image-set() and src() name resources without a url() wrapper, and a
+    // CSS-escaped spelling reaches here already decoded.
+    if (/image-set\s*\(/i.test(css) || /(^|[^\w-])src\s*\(/i.test(css)) {
+      return false;
+    }
     const urls = css.match(/url\s*\(\s*['"]?[^'")]*/gi) || [];
-    const inline = /^url\s*\(\s*['"]?(data:|#)/i;
-    return urls.every(function (entry) {
-      return inline.test(entry);
-    });
+    return urls.every(safeCssUrl);
   };
 
   // Markup the browser cannot parse or serialize (for example absurd nesting)
@@ -233,9 +259,11 @@ function sanitizeHtml(html) {
         }
         // Presentation attributes such as fill, filter or cursor take a
         // url() too, so anything that names one gets the CSS check. The gate
-        // runs on the decoded value, since u\72l( is url( to the browser.
+        // runs on the decoded value, since u\72l( is url( to the browser, and
+        // it covers the fetch functions that skip a url() wrapper.
+        const decoded = decodeCss(String(value));
         const cssValue = name === 'style' ||
-          /url\s*\(/i.test(decodeCss(String(value)));
+          /url\s*\(|image-set\s*\(|(^|[^\w-])src\s*\(/i.test(decoded);
         if (
           name.indexOf('on') === 0 ||
           (urlAttr && !safeUrl(value, tag)) ||
