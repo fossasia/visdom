@@ -305,6 +305,48 @@ def test_unrelated_float_runtime_error_propagates(args):
         _log(callback, args, {"loss": BrokenFloat()})
 
 
+@pytest.mark.parametrize("value", [torch.tensor(1.0 + 2.0j), torch.tensor([1.0 + 2.0j])])
+def test_complex_tensor_metric_does_not_skip_valid_metric(args, value):
+    viz = _mock_viz()
+    callback = VisdomCallback(viz, env="run")
+
+    _log(callback, args, {"complex_loss": value, "loss": 0.5})
+
+    viz.line.assert_called_once()
+    assert viz.line.call_args.kwargs["opts"]["title"] == "loss"
+    assert viz.line.call_args.kwargs["Y"] == [0.5]
+
+
+def test_large_number_metric_does_not_skip_valid_metric(args):
+    viz = _mock_viz()
+    callback = VisdomCallback(viz, env="run")
+
+    _log(callback, args, {"huge_loss": 10**400, "loss": 0.5})
+
+    viz.line.assert_called_once()
+    assert viz.line.call_args.kwargs["opts"]["title"] == "loss"
+    assert viz.line.call_args.kwargs["Y"] == [0.5]
+
+
+def test_broken_numel_does_not_skip_valid_metric(args):
+    class BrokenNumel:
+        def numel(self, required):
+            return required
+
+    viz = _mock_viz()
+    callback = VisdomCallback(viz, env="run")
+
+    _log(
+        callback,
+        args,
+        {"bad_loss": BrokenNumel(), "tensor": torch.Tensor, "loss": 0.5},
+    )
+
+    viz.line.assert_called_once()
+    assert viz.line.call_args.kwargs["opts"]["title"] == "loss"
+    assert viz.line.call_args.kwargs["Y"] == [0.5]
+
+
 def test_end_of_training_summary_is_recorded_but_not_plotted(args):
     viz = _mock_viz()
     callback = VisdomCallback(viz, env="run", params={})
