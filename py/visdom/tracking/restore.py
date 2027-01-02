@@ -94,15 +94,17 @@ def iter_run_events(json_path: str, metadata: Optional[dict] = None) -> Iterator
         for event in metadata.get("recent_events") or []:
             yield event
         return
-    with open(events_path, "r") as f:
+    # Decode one line at a time so a bad byte cannot discard a whole buffer.
+    with open(events_path, "rb") as f:
         for line in f:
             line = line.strip()
             if not line:
                 continue
             try:
-                yield json.loads(line)
+                event = json.loads(line.decode("utf-8"))
             except ValueError:
                 continue
+            yield event
 
 
 def load_run_events(json_path: str, metadata: Optional[dict] = None) -> list:

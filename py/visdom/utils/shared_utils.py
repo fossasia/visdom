@@ -25,6 +25,9 @@ import sys
 
 import numpy as np
 
+# The colormap a heatmap is created with when ``opts.colormap`` is not given.
+DEFAULT_HEATMAP_COLORMAP = "Viridis"
+
 _seen_warnings = set()
 _seen_warnings_lock = threading.Lock()
 
@@ -91,7 +94,11 @@ def get_visdom_path(filename=None):
 
 def _coerce_image_slider_index(index):
     """Validate and normalize a slider index to a plain Python int."""
-    if isinstance(index, np.ndarray):
+    if _is_torch_tensor(index):
+        if index.numel() != 1:
+            raise TypeError("image slider index must be a single integer value")
+        index = _prepare_tensor(index).item()
+    elif isinstance(index, np.ndarray):
         if index.size != 1:
             raise TypeError("image slider index must be a single integer value")
         index = index.item()
@@ -430,14 +437,19 @@ def _sanitize_nan_key(key):
     ``sort_keys=True`` comparing it against the other numeric keys instead
     of a str against an int.
 
-    json only recognises a real float, though, and np.float32 is not one, so
-    for a non-finite numpy scalar the wrapper is what has to go. Finite keys
-    are handed over untouched, numpy or not.
+    json only recognises a real str, int or float key, though, and
+    np.int64/np.bool_/np.float32 are none of those, so for a numpy scalar
+    whose native type is one of them the wrapper is what has to go -- the
+    same coercion _sanitize_nans already applies to values. Temporal
+    scalars are left as they are: item() is a bare epoch/unit count at
+    some units, not a key json should write.
     """
-    if not isinstance(key, np.generic):
+    if not isinstance(key, np.generic) or isinstance(
+        key, (np.datetime64, np.timedelta64)
+    ):
         return key
     value = key.item()
-    if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
+    if isinstance(value, (str, int, float)):
         return value
     return key
 
@@ -475,6 +487,18 @@ def _is_non_finite_float_error(error):
     a ``RecursionError``. Only the non-finite report is worth a retry.
     """
     return str(error).startswith(_NON_FINITE_FLOAT_ERROR)
+
+
+def log_axis_range(limits):
+    """``limits`` as the powers of ten Plotly wants, or None if one has none."""
+    # A bool would pass for 0 or 1.
+    if any(isinstance(limit, (bool, np.bool_)) for limit in limits):
+        return None
+    try:
+        exponents = [math.log10(limit) for limit in limits]
+    except (TypeError, ValueError):
+        return None
+    return exponents if all(math.isfinite(e) for e in exponents) else None
 
 
 def _is_missing_value(value):

@@ -14,7 +14,8 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import Mock, patch
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import Mock, PropertyMock, patch
 
 import numpy as np
 import pytest
@@ -412,6 +413,50 @@ class TestHookLockSerialization(unittest.TestCase):
     sharing the same underlying Visdom client must not have their captured
     calls cross-contaminate."""
 
+    def test_plot_succeeds_if_capture_ends_during_send(self):
+        vis = _unconnected_visdom()
+        # Simulate the recording thread restoring the hook just after lookup.
+        hook = PropertyMock(side_effect=[Mock(), None])
+        with patch.object(type(vis), "_on_send", hook, create=True):
+            self.assertEqual(vis.line(X=[1], Y=[0.1], win="loss"), "loss")
+
+    def test_background_plot_is_not_recorded_with_a_tracked_run(self):
+        vis = _unconnected_visdom()
+        started = threading.Event()
+        release = threading.Event()
+        posted = []
+
+        def post(url, data=None, **kwargs):
+            msg = json.loads(data)
+            if url.endswith("/events"):
+                posted.append((msg["eid"], msg["win"]))
+            if msg["eid"] == "training":
+                started.set()
+                self.assertTrue(release.wait(5))
+            return msg["win"]
+
+        vis._handle_post = post
+        with tempfile.TemporaryDirectory() as folder:
+            with RunTracker(
+                "training", out_dir=folder, record_data=True, capture_environment=False
+            ) as run:
+                tracked = run.track(vis)
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pending = pool.submit(
+                        tracked.line, X=[1], Y=[0.6], env="training", win="loss"
+                    )
+                    try:
+                        self.assertTrue(started.wait(5))
+                        win = vis.line(X=[1], Y=[0.1], env="other", win="loss")
+                        self.assertEqual(win, "loss")
+                    finally:
+                        release.set()
+                    self.assertEqual(pending.result(timeout=5), "loss")
+
+            self.assertEqual(posted, [("training", "loss"), ("other", "loss")])
+            calls = extract_replayable_calls(load_run_events(run.path))
+            self.assertEqual([call["msg"]["eid"] for call in calls], ["training"])
+
     def test_concurrent_tracked_calls_on_a_shared_client_do_not_cross_capture(self):
         self._tmp = tempfile.TemporaryDirectory()
         out_dir = self._tmp.name
@@ -705,6 +750,15 @@ class TestLoadRunEvents(unittest.TestCase):
             f.write("not json at all\n")
         events = load_run_events(run.path)
         self.assertTrue(all(isinstance(e, dict) for e in events))
+
+    def test_skips_invalid_utf8_between_valid_events(self):
+        path = self._write_metadata("exp", "exp.events.jsonl")
+        with open(os.path.join(self.out_dir, "exp.events.jsonl"), "wb") as f:
+            f.write(b'{"type":"created"}\n')
+            f.write(b'{"type":"broken-\x81"}\n')
+            f.write('{"type":"café"}\n'.encode("utf-8"))
+
+        self.assertEqual(load_run_events(path), [{"type": "created"}, {"type": "café"}])
 
     def _write_metadata(self, run_id, events_file):
         path = os.path.join(self.out_dir, run_id + ".json")

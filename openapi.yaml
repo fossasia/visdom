@@ -218,7 +218,9 @@ paths:
         When `data` is absent, retrieves the raw JSON data for a specific
         window (if `win` is provided) or all windows in an environment (if
         `win` is null). When `data` is present, sets (overwrites) the
-        window or environment data.
+        window or environment data. With `history` and a specific `win`,
+        reads a page of archived scalar points in arrival order. This
+        requires a plot created with `archive_history` and `max_points`.
       requestBody:
         required: true
         content:
@@ -231,23 +233,22 @@ paths:
         "200":
           description: >
             For GET operations: returns JSON data of the window or all
-            windows. For SET operations: no body, but broadcasts an
-            environment update.
+            windows, or a page of points for a history request. For SET
+            operations, broadcasts an environment update with no response body.
           content:
             application/json:
               schema:
                 oneOf:
                   - $ref: "#/components/schemas/WindowObject"
+                  - $ref: "#/components/schemas/WindowHistoryPage"
                   - type: object
                     additionalProperties:
                       $ref: "#/components/schemas/WindowObject"
                     description: Map of window IDs to window objects (when win is null).
         "400":
-          description: Authentication required but not provided (when login is enabled).
-        "500":
-          description: >
-            Server error. Occurs if the requested window does not exist
-            (unhandled assertion error).
+          description: Invalid request, missing window or unavailable archive.
+        "404":
+          description: The requested environment does not exist.
 
   /save:
     post:
@@ -323,31 +324,76 @@ paths:
     post:
       operationId: listEnvironments
       tags: [Environment]
-      summary: List all available environments
+      summary: List environments or read an environment's windows
       description: >
-        Returns a JSON array of all environment IDs currently loaded in
-        the server state. The request body is ignored but must be valid
-        JSON (an empty object `{}` is sufficient).
+        An empty body or JSON whitespace alone is treated as an empty object and lists
+        environment IDs. An eid alone returns its pane data. Malformed JSON and
+        JSON values other than objects return 400.
+        Summary mode pages through IDs, windows, traces or numeric points.
+        Include eid to list windows, win to list traces, and trace_index to read points.
       requestBody:
-        required: true
+        required: false
         content:
           application/json:
             schema:
               type: object
-              description: Request body is ignored. Send an empty object.
+              properties:
+                view: {type: string, enum: [summary]}
+                eid:
+                  description: >
+                    Full reads convert non-null IDs to strings. Summary reads
+                    require string IDs. Omit `eid` or pass `null` to list environments.
+                win: {type: [string, "null"]}
+                trace_index: {type: [integer, "null"], minimum: 0}
+                offset: {type: integer, minimum: 0}
+                limit: {type: integer, minimum: 1}
+              if:
+                required: [view]
+                properties: {view: {const: summary}}
+              then:
+                properties:
+                  eid: {type: [string, "null"]}
+                allOf:
+                  - if:
+                      required: [win]
+                      properties: {win: {type: string}}
+                    then:
+                      required: [eid]
+                      properties: {eid: {type: string}}
+                  - if:
+                      required: [trace_index]
+                      properties: {trace_index: {type: integer}}
+                    then:
+                      required: [win]
+                      properties:
+                        win: {type: string}
+                        limit: {maximum: 500, default: 100}
+                    else:
+                      properties:
+                        limit: {maximum: 50, default: 20}
       responses:
         "200":
-          description: JSON array of environment IDs.
+          description: Environment IDs, a pane map, or a compact page.
+          headers:
+            X-Visdom-Read-Version: {$ref: "#/components/headers/CompactReadVersion"}
+            X-Visdom-Workspace: {$ref: "#/components/headers/ReadWorkspace"}
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  type: string
-                examples:
-                  - ["main", "experiment_1", "experiment_2"]
+                anyOf:
+                  - {type: array, items: {type: string}}
+                  - {type: object}
+                  - $ref: "#/components/schemas/EnvironmentPage"
         "400":
-          description: Authentication required but not provided (when login is enabled).
+          description: Invalid read arguments.
+        "401":
+          description: Authentication required.
+        "403":
+          description: Workspace access refused.
+        "404":
+          description: Environment, window or trace not found.
+        "422":
+          description: An indivisible result exceeds 64 KiB.
 
   /fork_env:
     post:
@@ -415,8 +461,17 @@ paths:
         after the fact.
         Every action writes, so the endpoint is rejected with `403` when the
         server is running in readonly mode.
+
+
+        An empty body, or a body of only JSON whitespace (space, tab, line
+        feed, carriage return), is read as `{}`. That request returns `200`
+        and logs the default experiment on `main`. A missing or null `eid`
+        still means `main`.
       requestBody:
-        required: true
+        required: false
+        description: >
+          Optional. An empty body is accepted and logged as the default
+          experiment on `main`.
         content:
           application/json:
             schema:
@@ -447,10 +502,12 @@ paths:
                 metrics:
                   type: object
                   additionalProperties:
-                    type: number
+                    type: [number, "null"]
                   description: >
                     Metric observations as `{name: value}` (action `metrics`).
-                    Must be a non-empty object.
+                    Must be a non-empty object. `null` is how a NaN or an
+                    infinity reaches the server, and is what a `nan` alert
+                    rule watches for.
                 step:
                   type: integer
                   description: Optional training step for the metrics (action `metrics`).
@@ -468,9 +525,13 @@ paths:
                 $ref: "#/components/schemas/Experiment"
         "400":
           description: >
-            Invalid request — unknown `action`, non-object `params`/`tags`/`metrics`,
-            empty `metrics`, or a non-terminal `finish` status. Also returned when
-            authentication is required but not provided.
+            Invalid request — malformed JSON, a JSON value that is not an
+            object, Unicode whitespace that JSON does not permit (such as a
+            non-breaking space), JSON nested too deeply to decode, a
+            non-string `eid`, an unknown `action`, non-object
+            `params`/`tags`/`metrics`, empty `metrics`, or a non-terminal
+            `finish` status. A refused request does not store an experiment.
+            Also returned when authentication is required but not provided.
         "403":
           description: >
             Experiment logging is disabled because the server is in readonly
@@ -510,6 +571,13 @@ paths:
 
         Experiments are read back through the server's data store, so a server
         running with no persistence path configured has nothing to search.
+        An empty body or JSON whitespace alone is treated as an empty object. Malformed
+        JSON and JSON values other than objects return 400.
+        Summary mode accepts 1–50 rows, defaults to 20, and returns only run
+        metadata and the sort value. It requires integer JSON literals for
+        limit and offset. The full view also accepts whole numbers like 10.0.
+        Every page reads the current workspace. Changes to the matching runs
+        or their sort order between pages can repeat or skip runs.
       requestBody:
         required: false
         content:
@@ -517,15 +585,14 @@ paths:
             schema:
               type: object
               properties:
+                view: {type: string, enum: [summary], description: Use the compact response.}
                 query:
-                  type: string
-                  nullable: true
+                  type: [string, "null"]
                   description: >
                     Filter expression. Omitted, null or blank matches every
                     experiment.
                 sort_by:
-                  type: string
-                  nullable: true
+                  type: [string, "null"]
                   default: created_at
                   description: >
                     Field to sort by — any name a query can compare on.
@@ -535,66 +602,78 @@ paths:
                   default: true
                   description: Sort direction; newest/highest first by default.
                 limit:
-                  type: integer
-                  nullable: true
-                  minimum: 0
-                  maximum: 1000
-                  default: 100
                   description: >
-                    Maximum number of experiments in the reply, capped at 1000.
-                    `0` returns just the count; `null` asks for as many as the
-                    cap allows. A `limit` above the cap is coerced down to it
-                    rather than rejected, and the reply reports the `limit` it
-                    actually applied. `total` is never capped.
+                    Maximum number of experiments in the reply. In the full
+                    view the default is 100. Zero returns just the count.
+                    Null or any value above 1000 applies a limit of 1000.
+                    The response reports the applied limit and the uncapped total.
                 offset:
-                  type: integer
+                  type: [integer, "null"]
                   minimum: 0
                   maximum: 10000
                   default: 0
                   description: >
-                    Number of matches to skip before the returned page.
-                    `offset` + `limit` must not exceed 10000: a deep page is
-                    found by ranking everything above it, so its cost is its
-                    depth. Unlike `limit` this is rejected rather than coerced,
-                    since a changed `offset` would silently return a different
-                    page. Read past the window by narrowing `query`.
+                    Number of matches to skip. The full view treats `null` as zero.
+                    Summary mode requires an integer when supplied.
+                    The server rejects pages where `offset` plus the applied
+                    `limit` exceeds 10000. Narrow `query` to stay within this window.
+              if:
+                required: [view]
+                properties: {view: {const: summary}}
+              then:
+                properties:
+                  limit: {type: integer, minimum: 1, maximum: 50, default: 20}
+                  offset: {type: integer}
+              else:
+                properties:
+                  limit: {type: [integer, "null"], minimum: 0, default: 100}
       responses:
         "200":
           description: The matching page of experiments.
+          headers:
+            X-Visdom-Read-Version: {$ref: "#/components/headers/CompactReadVersion"}
+            X-Visdom-Workspace: {$ref: "#/components/headers/ReadWorkspace"}
           content:
             application/json:
               schema:
-                type: object
-                required: [experiments, total, limit, offset, query]
-                properties:
-                  experiments:
-                    type: array
-                    description: One page of matching experiments.
-                    items:
-                      $ref: "#/components/schemas/Experiment"
-                  total:
-                    type: integer
-                    description: >
-                      Total matches for the query, ignoring `limit`/`offset`.
-                  limit:
-                    type: integer
-                    description: >
-                      The limit actually applied to this reply, after the cap.
-                      Never `null`: a request that asked for everything is
-                      answered with the number it was given.
-                  offset:
-                    type: integer
-                    description: The offset applied to this reply.
-                  query:
-                    type: string
-                    description: The query used, `""` if none was given.
+                oneOf:
+                  -
+                    type: object
+                    required: [experiments, total, limit, offset, query]
+                    properties:
+                      experiments:
+                        type: array
+                        description: One page of matching experiments.
+                        items:
+                          $ref: "#/components/schemas/Experiment"
+                      total:
+                        type: integer
+                        description: >
+                          Total matches for the query, ignoring `limit`/`offset`.
+                      limit:
+                        type: integer
+                        minimum: 0
+                        maximum: 1000
+                        description: The limit applied after capping, even when fewer rows match.
+                      offset:
+                        type: integer
+                        description: The offset applied to this reply.
+                      query:
+                        type: string
+                        description: The query used, `""` if none was given.
+                  - $ref: "#/components/schemas/RunPage"
+        "422":
+          description: A compact result exceeds the 64 KiB limit.
         "400":
           description: >
             Invalid request — a body that is not a JSON object, malformed
             `query` syntax, a non-string `query`/`sort_by`, a `limit`/`offset`
-            that is not a non-negative integer, or an `offset` + `limit` past
-            the 10000 window. Also returned when authentication is required but
-            not provided.
+            outside the selected view's range, or an `offset` + applied
+            `limit` past the 10000 window.
+        "401":
+          description: Authentication required.
+        "403":
+          description: Workspace access refused.
 
   /experiments/compare:
     post:
@@ -622,6 +701,11 @@ paths:
 
         Experiments are read back through the server's data store, so a server
         running with no persistence path configured has nothing to compare.
+        An empty body or JSON whitespace alone is treated as an empty object. This
+        returns 400 because env_ids is required. Malformed JSON and JSON values
+        other than objects also return 400.
+        Summary mode accepts 1–10 distinct IDs. One ID returns its details.
+        Supply metric, statistic and order together to rank a comparison.
       requestBody:
         required: true
         content:
@@ -630,52 +714,122 @@ paths:
               type: object
               required: [env_ids]
               properties:
+                view: {type: string, enum: [summary], description: Use the compact response.}
+                metric: {type: [string, "null"], description: Metric to rank in compact mode.}
+                statistic: {enum: [last, min, max, null]}
+                order: {enum: [ascending, descending, null]}
                 env_ids:
                   type: array
                   minItems: 1
                   maxItems: 1000
                   description: >
-                    Environments to compare, in the order given. Duplicate ids
-                    collapse to one. At most 1000 per request, matching the
-                    largest page `/experiments/search` returns, since every
-                    named run is loaded and echoed back in full. A longer list
-                    is rejected rather than truncated — a diff of some of the
-                    runs asked for is a different answer, not a smaller one.
+                    Environments to compare, in the order given. The full view
+                    accepts up to 1000 entries and collapses duplicate IDs.
+                    The compact view accepts up to 10 distinct IDs.
                   items:
                     type: string
+              if:
+                required: [view]
+                properties: {view: {const: summary}}
+              then:
+                properties:
+                  env_ids:
+                    maxItems: 10
+                    uniqueItems: true
+                    items: {type: string, pattern: '\S'}
+                anyOf:
+                  - properties:
+                      metric: {type: "null"}
+                      statistic: {type: "null"}
+                      order: {type: "null"}
+                  - required: [metric, statistic, order]
+                    properties:
+                      metric: {type: string, minLength: 1}
+                      statistic: {type: string}
+                      order: {type: string}
       responses:
         "200":
           description: The comparison of the selected experiments.
+          headers:
+            X-Visdom-Read-Version: {$ref: "#/components/headers/CompactReadVersion"}
+            X-Visdom-Workspace: {$ref: "#/components/headers/ReadWorkspace"}
           content:
             application/json:
               schema:
-                type: object
-                required: [env_ids, experiments, params, metrics, tags]
-                properties:
-                  env_ids:
-                    type: array
-                    description: The runs compared, in the order compared.
-                    items:
-                      type: string
-                  experiments:
-                    type: array
-                    description: The compared experiments, in full.
-                    items:
-                      $ref: "#/components/schemas/Experiment"
-                  params:
-                    $ref: "#/components/schemas/ExperimentComparisonSection"
-                  metrics:
-                    $ref: "#/components/schemas/ExperimentComparisonSection"
-                  tags:
-                    $ref: "#/components/schemas/ExperimentComparisonSection"
+                oneOf:
+                  -
+                    type: object
+                    required: [env_ids, experiments, params, metrics, tags]
+                    properties:
+                      env_ids:
+                        type: array
+                        description: The runs compared, in the order compared.
+                        items:
+                          type: string
+                      experiments:
+                        type: array
+                        description: The compared experiments, in full.
+                        items:
+                          $ref: "#/components/schemas/Experiment"
+                      params:
+                        $ref: "#/components/schemas/ExperimentComparisonSection"
+                      metrics:
+                        $ref: "#/components/schemas/ExperimentComparisonSection"
+                      tags:
+                        $ref: "#/components/schemas/ExperimentComparisonSection"
+                  - $ref: "#/components/schemas/CompactComparison"
+        "422":
+          description: A compact result exceeds the 64 KiB limit.
         "400":
           description: >
             Invalid request — the body is not a JSON object, or `env_ids` is
             missing, empty, not a list, names more than 1000 environments, or
-            holds something other than strings.
-            Also returned when authentication is required but not provided.
+            holds something other than strings. Summary mode also rejects
+            duplicate IDs, more than ten IDs and incomplete ranking options.
+        "401":
+          description: Authentication required.
+        "403":
+          description: Workspace access refused.
         "404":
           description: One or more of the given `env_ids` has no experiment.
+
+  /experiments/history:
+    post:
+      operationId: readMetricHistory
+      tags: [Experiments]
+      summary: Read one page of a metric in logging order
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [eid, metric]
+              properties:
+                eid: {type: string}
+                metric: {type: string}
+                offset: {type: integer, minimum: 0, default: 0}
+                limit: {type: integer, minimum: 1, maximum: 500, default: 100}
+      responses:
+        "200":
+          description: Samples and a cursor within the selected metric.
+          headers:
+            X-Visdom-Read-Version: {$ref: "#/components/headers/CompactReadVersion"}
+            X-Visdom-Workspace: {$ref: "#/components/headers/ReadWorkspace"}
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HistoryPage"
+        "400":
+          description: Invalid read arguments.
+        "401":
+          description: Authentication required.
+        "403":
+          description: Workspace access refused.
+        "404":
+          description: Run or metric not found.
+        "422":
+          description: An indivisible result exceeds 64 KiB.
 
   /experiments/suggest:
     post:
@@ -803,6 +957,196 @@ paths:
           description: Authentication required but not provided.
         "403":
           description: Tag writes are disabled in readonly mode.
+
+  /experiments/alerts:
+    get:
+      operationId: getMetricAlerts
+      tags: [Experiments]
+      summary: Read the metric alert rules attached to an environment
+      description: >
+        Returns the environment's alert rules as a list, each carrying what it
+        watches and the state behind it — the streak of matching observations,
+        how many times it has fired, and the step it last fired at. Rules are
+        stored inside the existing `Experiment` metadata; no separate rule
+        index or persistence format is maintained. An environment without
+        rules returns an empty list.
+      parameters:
+        - in: query
+          name: eid
+          schema:
+            type: string
+          description: Environment ID. Defaults to `main`.
+      responses:
+        "200":
+          description: The environment's alert rules.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/AlertRule"
+        "401":
+          description: Authentication required but not provided.
+    post:
+      operationId: updateMetricAlerts
+      tags: [Experiments]
+      summary: Read, define, or drop an environment's metric alert rules
+      description: >
+        With `action: get` (the default) this reads the same data as GET.
+        `action: set` defines one rule from the `alert` object, replacing any
+        rule already watching that metric with that condition; the experiment
+        is created if the environment has none, so a rule can be set before
+        the run logs anything. `action: clear` drops the rules watching
+        `metric`, or only the one whose `condition` is named.
+
+        A rule is evaluated where the metrics it watches arrive, in
+        `POST /experiments/log` with `action: metrics`, and a rule that fires
+        broadcasts a `notification` command to the WebSocket and polling
+        clients watching that environment. Defining a rule on an experiment
+        that has finished is refused with 409: it would never record another
+        observation for the rule to judge. Clearing one is allowed.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                action:
+                  type: string
+                  enum: [get, set, clear]
+                  default: get
+                eid:
+                  type: string
+                  description: Target environment. Defaults to `main`.
+                metric:
+                  type: string
+                  description: >
+                    Required for `action: clear`. The watched metric whose
+                    rules are to be dropped.
+                condition:
+                  type: string
+                  description: >
+                    Optional for `action: clear`. Which of that metric's rules
+                    to drop, written either as it was set (`"> 2.0"`) or as
+                    the bare condition (`">"`). Absent drops all of them.
+                alert:
+                  type: object
+                  description: >
+                    Required for `action: set`.
+                  required: [metric, condition]
+                  properties:
+                    metric:
+                      type: string
+                      description: The metric to watch, as it is logged.
+                    condition:
+                      type: string
+                      description: >
+                        `"> <number>"`, `"< <number>"`, `"== <number>"`,
+                        `"nan"` (an observation that is not a finite number,
+                        including the `null` a NaN or an infinity becomes on
+                        the wire) or `"stalled"` (no improvement for
+                        `patience` observations). A fixed enum with a numeric
+                        operand, never an expression. The operand is read as
+                        the kind of number it is written as: one written as an
+                        integer is read with `int()` and keeps every digit it
+                        was written with, so `== 9007199254740993` watches
+                        that integer and not its neighbour, while a decimal or
+                        exponent operand is read with `float()`. An integer
+                        too long for Python to read exactly -- padded with
+                        leading zeros, or with digit separators, past the
+                        interpreter's conversion limit -- is refused rather
+                        than rounded onto the float path. `>=` and `<=` are
+                        not accepted. The number can also be sent as
+                        `threshold` beside a bare `">"`, `"<"` or `"=="`.
+                    threshold:
+                      type: [number, "null"]
+                      description: >
+                        The number to compare against, when `condition` is a
+                        bare operator. It must match when `condition` carries
+                        the number too, and is refused for `nan` and
+                        `stalled`.
+                    for_steps:
+                      type: integer
+                      minimum: 1
+                      default: 1
+                      description: >
+                        Consecutive matching observations before the rule
+                        fires. It fires on the one that completes the streak
+                        and not again until the streak breaks.
+
+                        "Consecutive" counts the observations the rule can
+                        judge, and that depends on the condition. For `>`,
+                        `<`, `==` and `stalled`, an observation that is not a
+                        finite number -- a NaN, an infinity, the `null` either
+                        becomes on the wire, or an integer too wide for a
+                        float -- leaves the streak exactly where it is,
+                        neither advancing nor breaking it, because a run that
+                        is already over its threshold is the one that starts
+                        logging nulls and re-arming there would spend a second
+                        notification on it. So `2, null, 2` completes a
+                        two-step streak, while a finite observation that does
+                        not match -- `2, 0, 2` -- starts it over.
+
+                        For `nan` the same observation is the match rather
+                        than the exception, so `null, null` completes a
+                        two-step streak and a finite observation is what
+                        starts it over.
+
+                        For `stalled` the two knobs are sequential rather than
+                        alternatives: `patience` decides when the metric counts
+                        as having stopped improving, and only then does the
+                        streak `for_steps` counts begin. A rule with
+                        `patience: 2` and `for_steps: 3` fires on the fourth
+                        observation without an improvement.
+                    patience:
+                      type: [integer, "null"]
+                      minimum: 1
+                      default: 10
+                      description: >
+                        Observations without an improvement before `stalled`
+                        fires. Refused on any other condition.
+                    goal:
+                      type: [string, "null"]
+                      enum: [min, max, null]
+                      default: min
+                      description: >
+                        Which direction improves, for `stalled`. Refused on
+                        any other condition.
+                    action:
+                      type: string
+                      enum: [toast]
+                      default: toast
+                      description: >
+                        How a firing is delivered. `toast` notifies every
+                        browser watching the environment.
+                    message:
+                      type: [string, "null"]
+                      maxLength: 200
+                      description: >
+                        Replaces the generated notification text.
+      responses:
+        "200":
+          description: The environment's alert rules after the change.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/AlertRule"
+        "400":
+          description: >
+            Unknown action, a missing or malformed `alert` object, an
+            unparseable condition, or a knob that does not apply to the
+            condition given.
+        "401":
+          description: Authentication required but not provided.
+        "403":
+          description: Alert writes are disabled in readonly mode.
+        "404":
+          description: Clearing a rule on an environment with no experiment.
+        "409":
+          description: Defining a rule on an experiment that has finished.
 
   /experiments/hparams:
     post:
@@ -1203,6 +1547,8 @@ paths:
       responses:
         "200":
           description: Server is healthy.
+          headers:
+            X-Visdom-Read-Version: {$ref: "#/components/headers/CompactReadVersion"}
           content:
             application/json:
               schema:
@@ -1423,6 +1769,13 @@ paths:
                 $ref: "#/components/schemas/SocketWrapResponse"
 
 components:
+  headers:
+    CompactReadVersion:
+      description: Advertised on health checks and successful compact reads.
+      schema: {type: string, const: "1"}
+    ReadWorkspace:
+      description: Resolved workspace slug on a successful workspace-scoped compact read.
+      schema: {type: string}
   securitySchemes:
     cookieAuth:
       type: apiKey
@@ -1433,6 +1786,139 @@ components:
         the server is started with `--enable_login`.
 
   schemas:
+    ReadPage:
+      type: object
+      required: [total, next_offset]
+      properties:
+        total: {type: integer, minimum: 0}
+        next_offset: {type: [integer, "null"], minimum: 0}
+    ReadRunIdentity:
+      type: object
+      required: [env_id, name, status, created_at, finished_at]
+      properties:
+        env_id: {type: string}
+        name: {type: string}
+        status: {type: string, enum: [running, finished, failed]}
+        created_at: {type: number}
+        finished_at: {type: [number, "null"]}
+    ReadMetricSample:
+      type: object
+      required: [value, step, timestamp]
+      additionalProperties: false
+      properties:
+        value: {type: [number, "null"]}
+        step: {type: [integer, "null"]}
+        timestamp: {type: [number, "null"]}
+    RunPage:
+      allOf:
+        - $ref: "#/components/schemas/ReadPage"
+      required: [runs]
+      unevaluatedProperties: false
+      properties:
+        runs:
+          type: array
+          items:
+            $ref: "#/components/schemas/ReadRunIdentity"
+            required: [sort_value]
+            properties:
+              sort_value: {description: Value of the sort field or null if absent.}
+            unevaluatedProperties: false
+    CompactComparison:
+      type: object
+      required: [env_ids]
+      additionalProperties: false
+      properties:
+        env_ids: {type: array, minItems: 1, maxItems: 10, uniqueItems: true, items: {type: string}}
+        run:
+          $ref: "#/components/schemas/ReadRunIdentity"
+          required: [description, params, tags, metrics]
+          unevaluatedProperties: false
+          properties:
+            description: {type: string}
+            params: {type: object, additionalProperties: true}
+            tags: {type: object, additionalProperties: true}
+            metrics:
+              type: object
+              additionalProperties: {$ref: "#/components/schemas/ReadMetricSample"}
+        params: {$ref: "#/components/schemas/ExperimentComparisonSection"}
+        metrics: {$ref: "#/components/schemas/ExperimentComparisonSection"}
+        tags: {$ref: "#/components/schemas/ExperimentComparisonSection"}
+        metric: {type: string}
+        statistic: {type: string, enum: [last, min, max]}
+        order: {type: string, enum: [ascending, descending]}
+        ranking:
+          type: array
+          items:
+            type: object
+            required: [env_id, rank, value, step, timestamp]
+            additionalProperties: false
+            properties:
+              env_id: {type: string}
+              rank: {type: integer, minimum: 1}
+              value: {type: number}
+              step: {type: [integer, "null"]}
+              timestamp: {type: [number, "null"]}
+        unranked: {type: array, items: {type: string}}
+      oneOf:
+        - required: [run]
+          properties: {env_ids: {maxItems: 1}}
+        - required: [params, metrics, tags]
+          properties: {env_ids: {minItems: 2}}
+    HistoryPage:
+      allOf:
+        - $ref: "#/components/schemas/ReadPage"
+      required: [points]
+      unevaluatedProperties: false
+      properties:
+        points:
+          type: array
+          items: {$ref: "#/components/schemas/ReadMetricSample"}
+    ReadWindow:
+      type: object
+      required: [win, title, type]
+      properties:
+        win: {type: string}
+        title: {type: [string, "null"]}
+        type: {type: [string, "null"]}
+    EnvironmentPage:
+      allOf:
+        - $ref: "#/components/schemas/ReadPage"
+      unevaluatedProperties: false
+      oneOf:
+        - required: [environments]
+          properties:
+            environments: {type: array, items: {type: string}}
+        - required: [windows]
+          properties:
+            windows:
+              type: array
+              items:
+                $ref: "#/components/schemas/ReadWindow"
+                unevaluatedProperties: false
+        - $ref: "#/components/schemas/ReadWindow"
+          required: [traces]
+          properties:
+            traces:
+              type: array
+              items:
+                type: object
+                required: [index, name, point_count]
+                additionalProperties: false
+                properties:
+                  index: {type: integer, minimum: 0}
+                  name: {type: [string, "null"]}
+                  point_count: {type: [integer, "null"], minimum: 0}
+        - required: [points]
+          properties:
+            points:
+              type: array
+              items:
+                type: object
+                required: [x, y]
+                additionalProperties: false
+                properties:
+                  x: {description: Recorded x coordinate or null when absent.}
+                  y: {type: [number, "null"]}
 
     ExperimentComparisonSection:
       type: object
@@ -1553,6 +2039,95 @@ components:
                 type: string
               value:
                 type: string
+        alerts:
+          type: array
+          description: >-
+            The environment's metric alert rules, stored on the experiment
+            record so they are forked and reloaded with it.
+          items:
+            $ref: "#/components/schemas/AlertRule"
+
+    AlertRule:
+      type: object
+      description: >-
+        One stored metric alert rule: what it watches, when it fires, and the
+        fold state that decides. Both alert operations answer with the whole
+        of an environment's list.
+
+        One of these objects can be sent straight back as the `alert` of a
+        `set` request. The fold state and `created_at` are ignored there:
+        re-stating a rule starts it over.
+
+        An integer `threshold` keeps every digit it was set with, which can be
+        more than a JSON decoder that reads every number as a double can hold:
+        JavaScript's `JSON.parse` reads `9007199254740993` as
+        `9007199254740992`, and a rule re-stated from that would silently
+        watch the neighbouring integer. Re-state such a threshold from the
+        condition string it was originally set with, or decode the reply with
+        a JSON decoder that preserves integers exactly.
+      properties:
+        metric:
+          type: string
+          description: >-
+            The metric watched, exactly as the rule was set with it. Matched
+            against logged metric names with `==` and never trimmed, so a
+            name is the same name on both paths.
+        condition:
+          type: string
+          enum: [">", "<", "==", "nan", "stalled"]
+          description: The canonical condition, without its operand.
+        threshold:
+          type: [number, "null"]
+          description: >-
+            The number the three comparing conditions judge against, and
+            `null` for the two that watch the shape of the series. An integer
+            threshold is stored as an integer so it keeps every digit it was
+            written with.
+        for_steps:
+          type: integer
+          minimum: 1
+          description: >-
+            Consecutive matching observations required before the rule fires.
+        patience:
+          type: [integer, "null"]
+          description: Observations without improvement; `stalled` only.
+        goal:
+          type: [string, "null"]
+          enum: [min, max, null]
+          description: Which direction improves; `stalled` only.
+        action:
+          type: string
+          enum: [toast]
+          description: How a firing is delivered.
+        message:
+          type: string
+          description: The caller's own notification text, or empty.
+        created_at:
+          type: number
+          description: Unix timestamp when the rule was set.
+        streak:
+          type: integer
+          description: >-
+            Consecutive matching observations so far. Persisted, so a
+            restarted server picks a streak up where it left off.
+        fire_count:
+          type: integer
+          description: How many times the rule has fired.
+        last_fired_at:
+          type: [number, "null"]
+          description: Unix timestamp of the last firing, or `null`.
+        last_fired_step:
+          type: [integer, "null"]
+          description: >-
+            The step the last firing was recorded at. Only a whole number is
+            kept; a step of any other kind is stored as `null` rather than
+            written into a record that could not be read back.
+        best:
+          type: [number, "null"]
+          description: Best value seen; `stalled` only.
+        since_best:
+          type: integer
+          description: Observations since `best` improved; `stalled` only.
 
     UploadErrorResponse:
       type: object
@@ -1683,6 +2258,16 @@ components:
             lets a client append and create in one call instead of asking
             `/win_exists` first. Ignored when the window already exists, and
             ignored when a non-empty `layout` is also present.
+        explicit_opts:
+          type: array
+          items:
+            type: string
+            enum: [mode, markersize]
+          description: >
+            Which of the trace's `mode` and marker `size` the caller chose,
+            as opposed to a default the client filled in. Only these replace
+            what an existing trace already has. When omitted, the existing
+            values are kept.
         opts_create:
           allOf:
             - $ref: "#/components/schemas/WindowOptions"
@@ -1696,6 +2281,15 @@ components:
 
     GetWindowDataRequest:
       type: object
+      required: [win]
+      not:
+        required: [data]
+      if:
+        required: [history]
+      then:
+        properties:
+          win:
+            type: string
       description: Request to retrieve window or environment data.
       properties:
         eid:
@@ -1710,10 +2304,49 @@ components:
             - "null"
           description: >
             Window ID. If null, returns all windows in the environment.
+        history:
+          type: object
+          description: Read one page from the window's scalar archive.
+          properties:
+            offset:
+              type: integer
+              minimum: 0
+              default: 0
+            limit:
+              type: integer
+              minimum: 1
+              maximum: 10000
+              default: 1000
+
+    WindowHistoryPage:
+      type: object
+      required: [points, offset, has_more]
+      properties:
+        points:
+          type: array
+          maxItems: 10000
+          items:
+            type: object
+            required: [trace, x, y]
+            properties:
+              trace:
+                type: string
+              x:
+                type: [number, "null"]
+              y:
+                type: [number, "null"]
+        offset:
+          type: integer
+          minimum: 0
+        has_more:
+          type: boolean
+          description: Advance offset by the number of points returned to read the next page.
 
     SetWindowDataRequest:
       type: object
-      required: [data]
+      required: [win, data]
+      not:
+        required: [history]
       description: Request to overwrite window or environment data.
       properties:
         eid:
@@ -2137,6 +2770,18 @@ components:
           description: >
             JPEG quality (0-100). If set, images are sent as JPEG
             instead of PNG.
+        max_points:
+          type: integer
+          minimum: 1
+          description: Retain the newest N points per trace in a rolling plot.
+        archive_history:
+          type: boolean
+          default: false
+          description: >
+            Archive all initial and appended x/y points of one 2D scatter or
+            scattergl trace. Missing and nonfinite coordinates are stored as
+            null and retain their position. Requires max_points at creation.
+            Cannot be combined with store_history.
         store_history:
           type: boolean
           description: >

@@ -44,6 +44,7 @@ _SECTION = (
 _FOLD_FIT_WORKERS = (
     ("sklearn.model_selection._validation", "_fit_and_score"),
     ("sklearn.model_selection._validation", "_fit_and_predict"),
+    ("sklearn.model_selection._validation", "_incremental_fit_estimator"),
     ("sklearn.model_selection._validation", "_permutation_test_score"),
     ("sklearn.model_selection._search", "_fit_and_score"),
 )
@@ -64,7 +65,8 @@ class VisdomSklearnLogger:
 
     GridSearchCV and RandomizedSearchCV produce a bar chart of
     mean_test_score per parameter combination and a text pane with
-    best_params_ and best_score_. All other estimators produce a text
+    best_params_ and best_score_ (a callable refit has no best_score_,
+    so a note is shown instead). All other estimators produce a text
     pane with dataset shape, train score, fit time, and hyperparameters.
     Estimators that expose a per-iteration training history
     (MLPClassifier/MLPRegressor via loss_curve_,
@@ -370,27 +372,35 @@ class VisdomSklearnLogger:
                 "rownames": ["combo_{}".format(i) for i in range(n)],
             },
         )
-        if hasattr(est, "best_score_"):
-            summary_rows = "".join(
-                [
+        # best_* attributes of an earlier fit stay on the estimator, so follow
+        # sklearn's rule for setting them instead of checking that they exist:
+        # a callable refit sets no best_score_, and a multi-metric search with
+        # refit=False sets neither best_score_ nor best_params_.
+        if refit or not est.multimetric_:
+            params = est.best_params_
+            if callable(refit):
+                rows = [
+                    self._row("fit_time", "{:.2f}s".format(duration)),
+                    self._row("note", "callable refit: best_score_ unavailable"),
+                ]
+            else:
+                rows = [
                     self._row("best_score", "{:.4f}".format(est.best_score_)),
                     self._row("fit_time", "{:.2f}s".format(duration)),
                 ]
-            )
-            param_rows = "".join(
-                self._row(k, v) for k, v in sorted(est.best_params_.items())
-            )
+            summary_rows = "".join(rows)
         else:
+            params = {}
             summary_rows = "".join(
                 [
                     self._row("fit_time", "{:.2f}s".format(duration)),
                     self._row(
                         "note",
-                        "refit=False: best_score_/best_params_ " "unavailable",
+                        "refit=False or falsy: best_score_/best_params_ unavailable",
                     ),
                 ]
             )
-            param_rows = ""
+        param_rows = "".join(self._row(k, v) for k, v in sorted(params.items()))
         body = (
             "<div {wrap}>"
             "<div {title}>{name}</div>"

@@ -466,6 +466,92 @@ class TestLogCv(unittest.TestCase):
         self.assertIn("refit=False", body)
         self.assertNotIn(">best_score<", body)
 
+    def test_callable_refit_shows_best_params(self):
+        """A callable refit sets best_params_ but not best_score_."""
+        gs = GridSearchCV(
+            LogisticRegression(), {"C": [0.1, 1.0]}, cv=2, refit=lambda results: 1
+        ).fit(self.X, self.y)
+        self.logger._log_cv(gs, 1.2)
+        body = self.logger.viz.text.call_args[0][0]
+        self.assertIn(self.logger._row("C", 1.0), body)
+        self.assertIn("callable refit: best_score_ unavailable", body)
+        self.assertNotIn("refit=False", body)
+
+    def test_callable_refit_hides_a_stale_best_score(self):
+        """sklearn keeps best_score_ from an earlier refit=True fit."""
+        gs = GridSearchCV(LogisticRegression(), {"C": [0.1, 1.0]}, cv=2).fit(
+            self.X, self.y
+        )
+        gs.set_params(refit=lambda results: 0).fit(self.X, self.y)
+        self.assertTrue(hasattr(gs, "best_score_"))
+        self.logger._log_cv(gs, 1.2)
+        body = self.logger.viz.text.call_args[0][0]
+        self.assertIn(self.logger._row("C", 0.1), body)
+        self.assertNotIn(">best_score<", body)
+
+    def test_refit_false_hides_params_of_an_earlier_callable_refit(self):
+        """sklearn keeps best_params_ from the earlier fit."""
+        gs = GridSearchCV(
+            LogisticRegression(),
+            {"C": [0.1, 1.0]},
+            cv=2,
+            scoring=["accuracy", "f1_macro"],
+            refit=lambda results: 1,
+        ).fit(self.X, self.y)
+        gs.set_params(refit=False).fit(self.X, self.y)
+        self.assertTrue(hasattr(gs, "best_params_"))
+        self.logger._log_cv(gs, 1.2)
+        body = self.logger.viz.text.call_args[0][0]
+        self.assertNotIn(self.logger._row("C", 1.0), body)
+
+    def test_refit_false_hides_the_best_result_of_an_earlier_fit(self):
+        """sklearn keeps best_score_ and best_params_ from the earlier fit."""
+        gs = GridSearchCV(LogisticRegression(), {"C": [0.1, 1.0]}, cv=2).fit(
+            self.X, self.y
+        )
+        row = self.logger._row("C", gs.best_params_["C"])
+        gs.set_params(scoring=["accuracy", "f1_macro"], refit=False)
+        gs.fit(self.X, self.y)
+        self.assertTrue(hasattr(gs, "best_score_"))
+        self.logger._log_cv(gs, 1.2)
+        body = self.logger.viz.text.call_args[0][0]
+        self.assertIn("refit=False", body)
+        self.assertNotIn(">best_score<", body)
+        self.assertNotIn(row, body)
+
+    def test_falsy_callable_refit_hides_params_of_an_earlier_fit(self):
+        """sklearn checks refit as a boolean, so a callable that is false
+        leaves the earlier best_params_ in place on a multi-metric search."""
+
+        class FalsyCallable(list):
+            def __call__(self, results):
+                return 0
+
+        gs = GridSearchCV(
+            LogisticRegression(),
+            {"C": [123.0]},
+            cv=2,
+            scoring=["accuracy", "f1_macro"],
+            refit="accuracy",
+        ).fit(self.X, self.y)
+        gs.set_params(param_grid={"C": [42.0]}, refit=FalsyCallable())
+        gs.fit(self.X, self.y)
+        self.assertEqual(gs.best_params_, {"C": 123.0})
+        self.logger._log_cv(gs, 1.2)
+        body = self.logger.viz.text.call_args[0][0]
+        self.assertNotIn(self.logger._row("C", 123.0), body)
+        self.assertNotIn(">best_score<", body)
+        self.assertIn("best_score_/best_params_ unavailable", body)
+
+    def test_single_metric_refit_false_still_shows_the_best_result(self):
+        gs = GridSearchCV(
+            LogisticRegression(), {"C": [0.1, 1.0]}, cv=2, refit=False
+        ).fit(self.X, self.y)
+        self.logger._log_cv(gs, 1.2)
+        body = self.logger.viz.text.call_args[0][0]
+        self.assertIn(">best_score<", body)
+        self.assertIn(self.logger._row("C", gs.best_params_["C"]), body)
+
     def test_multi_metric_uses_refit_metric_score_key(self):
         gs = GridSearchCV(
             LogisticRegression(),
@@ -836,6 +922,41 @@ class TestFoldFitWorkers(unittest.TestCase):
                     run()
                 mock_log.assert_not_called()
                 self.assertEqual(self.logger._depth, 0)
+
+    def test_incremental_learning_curve_does_not_log_fold_fits(self):
+        from sklearn.neural_network import _multilayer_perceptron
+        from sklearn.preprocessing import LabelBinarizer
+
+        # MLPClassifier fits a label binarizer on the first partial_fit.
+        class Labels(LabelBinarizer):
+            pass
+
+        self._patch_workers()
+        self.logger._patch(Labels, is_cv=False)
+        X, y = self._data()
+
+        def run_curve():
+            return learning_curve(
+                MLPClassifier(hidden_layer_sizes=(2,), random_state=0),
+                X,
+                y,
+                cv=3,
+                train_sizes=[0.5, 1.0],
+                exploit_incremental_learning=True,
+            )
+
+        with patch.object(
+            _multilayer_perceptron, "LabelBinarizer", Labels
+        ), patch.object(self.logger, "_log_plain") as log:
+            result = run_curve()
+            log.assert_not_called()
+            Labels().fit(y)
+            log.assert_called_once()
+
+            VisdomSklearnLogger.active = None
+            for actual, expected in zip(run_curve(), result):
+                np.testing.assert_array_equal(actual, expected)
+            log.assert_called_once()
 
     def test_fit_outside_a_helper_is_still_logged(self):
         self._patch_workers()

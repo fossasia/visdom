@@ -178,6 +178,34 @@ def test_eager_preserves_extra_env_keys(store, app_factory):
     assert app.state["expt"]["experiment"] == experiment
 
 
+MALFORMED_FILES = pytest.mark.parametrize(
+    "content",
+    [
+        '{"jsons": [], "reload": {}}',
+        '{"jsons": {"w1": "not a pane"}, "reload": {}}',
+    ],
+    ids=["jsons_is_a_list", "a_pane_is_a_string"],
+)
+# A file that does not parse is set aside instead: see corrupt_env_files.py.
+
+
+@MALFORMED_FILES
+def test_eager_leaves_a_malformed_env_unloaded(env_path, app_factory, content):
+    """Opening it reports a malformed env, and its file is never written over."""
+    path = os.path.join(env_path, "broken.json")
+    with open(path, "w") as fn:
+        fn.write(content)
+
+    app = app_factory(eager_data_loading=True)
+
+    assert isinstance(app.state["broken"], LazyEnvData)
+    with pytest.raises(ValueError, match="broken"):
+        app.state["broken"]["jsons"]
+    app.shutdown_storage()
+    with open(path) as fn:
+        assert fn.read() == content
+
+
 def test_load_state_routes_through_storage(store, app_factory):
     """Discovery lists through the store, and the read is deferred to access."""
     store.save_env("expt", env_payload())
@@ -358,6 +386,26 @@ def test_eager_workspace_load_keeps_extra_env_keys(app_factory, env_path):
 
     assert space.state["expt"]["experiment"] == experiment
     assert space.state["expt"]["jsons"] == env_payload("w1")["jsons"]
+
+
+@MALFORMED_FILES
+def test_eager_workspace_load_leaves_a_malformed_env_unloaded(
+    app_factory, env_path, content
+):
+    """A workspace loaded eagerly treats a malformed env as the server does."""
+    folder = os.path.join(env_path, "workspaces", "ws-a")
+    os.makedirs(folder)
+    path = os.path.join(folder, "broken.json")
+    with open(path, "w") as fn:
+        fn.write(content)
+
+    space = app_factory(eager_data_loading=True).workspace_env_manager.space("ws-a")
+
+    assert isinstance(space.state["broken"], LazyEnvData)
+    with pytest.raises(ValueError, match="broken"):
+        space.state["broken"]["jsons"]
+    with open(path) as fn:
+        assert fn.read() == content
 
 
 @pytest.mark.parametrize(
@@ -834,6 +882,23 @@ def test_http_close_of_a_whole_env_can_be_undone_pane_by_pane(spy_store, env_pat
     assert count_deleted(spy_store, "expt") == 2
     assert pop_deleted(spy_store, "expt")[0] == "win_1"
     assert pop_deleted(spy_store, "expt")[0] == "win_0"
+
+
+def test_http_close_reports_the_undo_count_and_the_closed_ids(spy_store, env_path):
+    """Browsers are not relied on to report a close back to the server."""
+    env = env_with("win_0", "win_1")
+    handler = close_handler(spy_store, env_path, {"expt": env})
+    sub = handler.add_sub(eid="expt")
+    source = handler.sources["py"] = FakeSocket()
+
+    close_over_http(handler, eid="expt", win=None)
+
+    assert sub.last()["command"] == "undo_state"
+    assert sub.last()["count"] == 2
+    events = source.sent
+    assert [event["event_type"] for event in events] == ["close", "close"]
+    assert [event["target"] for event in events] == ["win_0", "win_1"]
+    assert [event["pane_data"] for event in events] == [None, None]
 
 
 def test_http_close_of_a_pane_that_is_already_gone_writes_nothing(spy_store, env_path):
@@ -1315,6 +1380,21 @@ def race_close_with_rewrite(handler, store, eid, rewritten, **args):
     asyncio.run(main())
 
 
+def test_http_close_tells_sources_about_a_pane_written_again_behind_it(
+    spy_store, env_path, storage_worker
+):
+    """The first pane still closed, so callbacks get its event."""
+    handler = close_handler(spy_store, env_path, {"expt": env_with("win_0")})
+    handler.storage_executor = storage_worker
+    source = handler.sources["py"] = FakeSocket()
+
+    race_close_with_rewrite(handler, spy_store, "expt", "win_0", win="win_0")
+
+    assert [event["event_type"] for event in source.sent] == ["close"]
+    assert source.last()["target"] == "win_0"
+    assert "win_0" in handler.state["expt"]["jsons"]
+
+
 def test_http_close_does_not_announce_a_pane_written_again_behind_it(
     spy_store, env_path, storage_worker
 ):
@@ -1576,6 +1656,61 @@ def test_serving_an_env_deleted_mid_read_does_not_relist_it(
 
     assert "expt" not in handler.state
     assert spy_store.list_envs() == []
+
+
+def test_warming_a_cold_env_deleted_mid_read_does_not_raise_or_relist_it(
+    spy_store, env_path
+):
+    """A cold LazyEnvData deleted mid-read is not primed with the empty read.
+
+    Without checking that ``handler.state[eid]`` still holds the same object,
+    ``warm_env`` calls ``prime({})`` on the deleted entry and raises
+    ``ValueError``, which ``EnvHandler.post`` reports as invalid JSON.
+    """
+    spy_store.save_env("expt", env_payload("w1"))
+    cold = LazyEnvData(spy_store, "expt")
+    handler = FakeHandler(state={"expt": cold}, storage=spy_store, env_path=env_path)
+    sub = handler.add_sub(eid="expt")
+
+    async def main():
+        with read_held_open(spy_store, "expt") as (reading, finish):
+            serving = asyncio.ensure_future(serve_env(handler, "expt", sub))
+            await asyncio.to_thread(reading.wait, 10)
+            removal = DeleteEnvHandler.wrap_func(handler, {"eid": "expt"})
+            if removal is not None:
+                await removal
+            finish.set()
+            await serving
+
+    asyncio.run(main())
+
+    assert not cold.is_loaded
+    assert "expt" not in handler.state
+    assert spy_store.list_envs() == []
+
+
+def test_warming_a_cold_env_replaced_mid_read_leaves_the_replacement(
+    spy_store, env_path, storage_worker
+):
+    """A cold LazyEnvData replaced mid-read is left unprimed."""
+    spy_store.save_env("expt", env_payload("w1"))
+    cold = LazyEnvData(spy_store, "expt")
+    replacement = env_payload("w2")
+    handler = FakeHandler(state={"expt": cold}, storage=spy_store, env_path=env_path)
+    handler.storage_executor = storage_worker
+
+    async def main():
+        with read_held_open(spy_store, "expt") as (reading, finish):
+            warming = asyncio.ensure_future(warm_env(handler, "expt"))
+            await asyncio.to_thread(reading.wait, 10)
+            handler.state["expt"] = replacement
+            finish.set()
+            await warming
+
+    asyncio.run(main())
+
+    assert not cold.is_loaded
+    assert handler.state["expt"] is replacement
 
 
 def test_a_warmed_send_does_not_read_the_env_again(spy_store, env_path):

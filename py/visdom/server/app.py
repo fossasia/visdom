@@ -28,9 +28,13 @@ from visdom.utils.server_utils import (
     LazyEnvData,
     broadcast_envs,
     delete_env_off_loop,
+    env_is_valid,
     purge_env,
+    restrict_to_owner,
+    session_token,
 )
 from visdom.data_model.json_store import JSONStore
+from visdom.server.handlers.compact_reads import ExperimentHistoryHandler
 from visdom.server.workspace_manager import WorkspaceManager
 from visdom.server.workspace_env_manager import WorkspaceEnvManager, remove_directory
 from visdom.server.ownership import (
@@ -40,6 +44,7 @@ from visdom.server.ownership import (
     WS_TRY_AGAIN_LATER,
     local_addresses,
 )
+from visdom.server.handlers.base_handlers import VisdomStaticFileHandler
 from visdom.server.handlers.socket_handlers import (
     SocketHandler,
     SocketWrap,
@@ -54,6 +59,7 @@ from visdom.server.handlers.experiments_handler import (
 from visdom.server.handlers.tracking_restore_handler import RestoreRunHandler
 from visdom.server.handlers.web_handlers import (
     ActivityHandler,
+    AlertsHandler,
     EvictHandler,
     CloseHandler,
     CompareHandler,
@@ -77,6 +83,7 @@ from visdom.server.handlers.web_handlers import (
     SaveHandler,
     TagsHandler,
     UpdateHandler,
+    DownloadEnvHandler,
     UploadEnvHandler,
     UserSettingsHandler,
 )
@@ -106,8 +113,8 @@ tornado_settings = {
     "autoescape": None,
     "debug": "/dbg/" in __file__,
     "static_path": get_visdom_path("static"),
+    "static_handler_class": VisdomStaticFileHandler,
     "template_path": get_visdom_path("static"),
-    "compiled_template_cache": False,
 }
 
 
@@ -183,6 +190,9 @@ class Application(tornado.web.Application):
         save_interval=DEFAULT_SAVE_INTERVAL,
         save_threshold=DEFAULT_SAVE_THRESHOLD,
         env_idle_seconds=DEFAULT_ENV_IDLE_SECONDS,
+        *,
+        max_poll_queue_bytes=0,
+        max_poll_queue_messages=0,
     ):
         self.eager_data_loading = eager_data_loading
         self.max_image_history = DEFAULT_MAX_IMAGE_HISTORY
@@ -190,7 +200,7 @@ class Application(tornado.web.Application):
         self.max_plot_history = DEFAULT_MAX_PLOT_HISTORY
         self.max_text_lines = DEFAULT_MAX_TEXT_LINES
         self.env_path = env_path
-        self.storage = JSONStore(env_path)
+        self.storage = JSONStore(env_path, readonly=readonly)
         self.workspace_manager = (
             WorkspaceManager() if os.environ.get("VISDOM_GATEWAY_URL") else None
         )
@@ -200,9 +210,13 @@ class Application(tornado.web.Application):
         self.subs = {}
         self.sources = {}
         self.port = port
-        self.base_url = base_url
+        self.base_url = base_url.rstrip("/")
         self.readonly = readonly
+        # Copy, so the caller's dict is left alone.
+        if user_credential:
+            user_credential = dict(user_credential)
         self.user_credential = user_credential
+        self.session_token = None
         self.login_enabled = False
         self.last_access = time.time()
         self.wrap_socket = use_frontend_client_polling
@@ -215,8 +229,15 @@ class Application(tornado.web.Application):
 
         if user_credential:
             self.login_enabled = True
-            with open(DEFAULT_ENV_PATH + "COOKIE_SECRET", "r") as fn:
+            cookie_path = DEFAULT_ENV_PATH + "COOKIE_SECRET"
+            restrict_to_owner(cookie_path)
+            with open(cookie_path, "r") as fn:
                 settings["cookie_secret"] = fn.read()
+            self.session_token = session_token(
+                settings["cookie_secret"], user_credential
+            )
+            # Works as a password, so it is not kept.
+            user_credential.pop("client_hash", None)
 
         self.server_state = ServerState(
             state=self.state,
@@ -238,6 +259,8 @@ class Application(tornado.web.Application):
             save_interval=save_interval,
             save_threshold=save_threshold,
             env_idle_seconds=env_idle_seconds,
+            max_poll_queue_bytes=max_poll_queue_bytes,
+            max_poll_queue_messages=max_poll_queue_messages,
         )
         self.server_state.live_updates = make_live_queue(self.server_state)
 
@@ -277,6 +300,7 @@ class Application(tornado.web.Application):
             (r"%s/compare/(.*)" % self.base_url, CompareHandler, server_state_args),
             (r"%s/save" % self.base_url, SaveHandler, server_state_args),
             (r"%s/upload_env" % self.base_url, UploadEnvHandler, server_state_args),
+            (r"%s/download_env" % self.base_url, DownloadEnvHandler, server_state_args),
             (r"%s/error/(.*)" % self.base_url, ErrorHandler, server_state_args),
             (r"%s/win_exists" % self.base_url, ExistsHandler, server_state_args),
             (r"%s/win_data" % self.base_url, DataHandler, server_state_args),
@@ -285,6 +309,11 @@ class Application(tornado.web.Application):
             (r"%s/fork_env" % self.base_url, ForkEnvHandler, server_state_args),
             (r"%s/restore_run" % self.base_url, RestoreRunHandler, server_state_args),
             (r"%s/log" % experiments_url, ExperimentLogHandler, server_state_args),
+            (
+                r"%s/history" % experiments_url,
+                ExperimentHistoryHandler,
+                server_state_args,
+            ),
             (
                 r"%s/search" % experiments_url,
                 ExperimentSearchHandler,
@@ -311,6 +340,7 @@ class Application(tornado.web.Application):
                 server_state_args,
             ),
             (r"%s/tags" % experiments_url, TagsHandler, server_state_args),
+            (r"%s/alerts" % experiments_url, AlertsHandler, server_state_args),
             (
                 r"%s/user/(.*)" % self.base_url,
                 UserSettingsHandler,
@@ -764,24 +794,17 @@ class Application(tornado.web.Application):
         for eid in self.storage.list_envs():
             if self.eager_data_loading:
                 env_data = self.storage.load_env(eid)
-                if not isinstance(env_data, dict):
-                    env_data = {}
-
-                if "jsons" not in env_data or "reload" not in env_data:
-                    logging.warning(
-                        "Environment '%s' is malformed or missing expected fields.",
-                        eid,
-                    )
-
-                # Copy the whole env rather than picking out jsons/reload, so
-                # keys the server does not read itself (such as the experiment
-                # metadata blob) survive the load and are still there when the
-                # env is saved back. LazyEnvData keeps them for the lazy path.
-                state[eid] = dict(env_data)
-                state[eid].setdefault("jsons", {})
-                state[eid].setdefault("reload", {})
-            else:
-                state[eid] = LazyEnvData(self.storage, eid)
+                if env_is_valid(env_data):
+                    # Copy the whole env rather than picking out jsons/reload,
+                    # so keys the server does not read itself (such as the
+                    # experiment metadata blob) survive the load and are still
+                    # there when the env is saved back. LazyEnvData keeps them
+                    # for the lazy path.
+                    state[eid] = dict(env_data)
+                    continue
+                # A malformed env is left lazy, as on the lazy path: opening it
+                # reports it, and nothing is written over its file.
+            state[eid] = LazyEnvData(self.storage, eid)
 
         if "main" not in state:
             state["main"] = {"jsons": {}, "reload": {}}

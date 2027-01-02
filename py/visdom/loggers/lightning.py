@@ -13,6 +13,8 @@ from pathlib import PurePath
 import uuid
 import warnings
 
+from visdom.tracking.graphs import _send_accepted
+
 try:
     from lightning.pytorch.loggers import Logger
     from lightning.pytorch.loggers.logger import rank_zero_experiment
@@ -255,13 +257,14 @@ class VisdomLightningLogger(Logger):
                 update="append",
             )
             return
+        self.viz._last_response_status = None
         win = self.viz.line(
             X=[x],
             Y=[value],
             env=self.env,
             opts={"title": key, "xlabel": "step", "ylabel": key},
         )
-        if win:
+        if win and _send_accepted(self.viz, win):
             self._wins[key] = win
 
     @rank_zero_only
@@ -321,10 +324,11 @@ class VisdomLightningLogger(Logger):
                     opts={"title": "hyperparameters"},
                 )
             else:
+                self.viz._last_response_status = None
                 win = self.viz.properties(
                     content, env=self.env, opts={"title": "hyperparameters"}
                 )
-                if win:
+                if win and _send_accepted(self.viz, win):
                     self._hparam_win = win
         except Exception as e:
             warnings.warn(

@@ -30,10 +30,16 @@ import time
 import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from stat import S_ISREG
 
 from visdom.data_model.json_store import HASHED_ENV_RE, JSONStore
 from visdom.server.server_state import ServerState
-from visdom.utils.server_utils import AccessTrackingDict, LazyEnvData, escape_eid
+from visdom.utils.server_utils import (
+    AccessTrackingDict,
+    LazyEnvData,
+    env_is_valid,
+    escape_eid,
+)
 from visdom.utils.shared_utils import ensure_dir_exists
 
 # How long a disk scan is reused before the directories are walked again.
@@ -57,6 +63,8 @@ _INHERITED_SETTINGS = (
     "save_interval",
     "save_threshold",
     "env_idle_seconds",
+    "max_poll_queue_bytes",
+    "max_poll_queue_messages",
 )
 
 
@@ -69,14 +77,12 @@ def build_state(storage, eager=False, ensure_main=True):
             {"main": {"jsons": {}, "reload": {}}} if ensure_main else {}
         )
     for eid in storage.list_envs():
-        if eager:
-            env_data = storage.load_env(eid)
-            if not isinstance(env_data, dict):
-                env_data = {}
+        env_data = storage.load_env(eid) if eager else None
+        if env_is_valid(env_data):
             state[eid] = dict(env_data)
-            state[eid].setdefault("jsons", {})
-            state[eid].setdefault("reload", {})
         else:
+            # A malformed env stays lazy, so it is reported rather than
+            # served empty and written over.
             state[eid] = LazyEnvData(storage, eid)
     if ensure_main and "main" not in state:
         state["main"] = {"jsons": {}, "reload": {}}
@@ -294,20 +300,23 @@ class WorkspaceEnvManager:
             entries = []
 
         for entry in entries:
-            if not entry.is_dir():
+            if not entry.is_dir(follow_symlinks=False):
                 continue
             total = 0
             newest = 0.0
-            try:
-                for item in os.scandir(entry.path):
+            # Scalar archives live below history/<environment>/. Count actual
+            # files, including their last write, without following links out.
+            for directory, _, files in os.walk(entry.path):
+                for name in files:
                     try:
-                        stat = item.stat()
+                        stat = os.stat(
+                            os.path.join(directory, name), follow_symlinks=False
+                        )
                     except OSError:
                         continue
-                    total += stat.st_size
-                    newest = max(newest, stat.st_mtime)
-            except OSError:
-                continue
+                    if S_ISREG(stat.st_mode):
+                        total += stat.st_size
+                        newest = max(newest, stat.st_mtime)
             found[entry.name] = {"bytes": total, "last_active_at": newest or None}
 
         with self._disk_lock:
@@ -315,8 +324,8 @@ class WorkspaceEnvManager:
             self._disk_scanned_at = now
             return self._disk_cache
 
-    def loaded_space(self, workspace_id):
-        """The state for a workspace only if something has already built it.
+    def loaded_space(self, workspace_id, slug=None):
+        """Return an existing workspace and refresh its slug when supplied.
 
         ``space`` creates one on demand, which is right for a request arriving
         for that workspace and wrong for a caller sweeping every workspace on
@@ -324,7 +333,10 @@ class WorkspaceEnvManager:
         been dormant, so a tidy-up would leave a file behind everywhere it went.
         """
         with self._lock:
-            return self._states.get(canonical_id(workspace_id))
+            state = self._states.get(canonical_id(workspace_id))
+            if state is not None and slug and state.slug != slug:
+                state.slug = slug
+            return state
 
     def workspace_storage(self, workspace_id):
         """A store over one workspace's directory, without building its state.
@@ -335,7 +347,9 @@ class WorkspaceEnvManager:
         """
         if self.base_env_path is None:
             return JSONStore(None)
-        return JSONStore(self._workspace_path(workspace_id))
+        return JSONStore(
+            self._workspace_path(workspace_id), readonly=self.default_state.readonly
+        )
 
     def workspace_directory(self, workspace_id):
         """Where one workspace's files live, or ``None`` for anything else.
@@ -432,7 +446,7 @@ class WorkspaceEnvManager:
         else:
             env_path = self._workspace_path(workspace_id)
             ensure_dir_exists(env_path)
-            storage = JSONStore(env_path)
+            storage = JSONStore(env_path, readonly=self.default_state.readonly)
 
         settings = {
             name: getattr(self.default_state, name) for name in _INHERITED_SETTINGS
