@@ -44,7 +44,7 @@ vis.graph(
 | Argument | Description |
 |----------|-------------|
 | `edges` | 2D array of shape `[N, 2]` defining source-destination node pairs |
-| `edgeLabels` | List of custom edge labels. If not provided each edge gets a label "source-destination" (e.g. "1-2"). Size should equal the number of edges. |
+| `edgeLabels` | List of custom edge labels. If not provided, each edge gets a label "source-destination" (e.g. "1-2"). Size can equal either the number of input edges or unique links. Labels follow input order, and the first label is retained when duplicate edges are collapsed. Labels are accessed using `edgeLabels[i]`; dictionaries must use integer keys matching these positions, while pandas Series use integer index labels. |
 | `nodeLabels` | List of custom node labels. If not provided each node gets a label same as its numeric value. Size should equal the number of nodes. |
 
 ## Supported Options

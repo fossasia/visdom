@@ -281,7 +281,8 @@ async def _serve(
         logging.info(f"Internal endpoints on port {internal_port}")
 
     logging.info("Application Started")
-    logging.info(f"Working directory: {os.path.abspath(env_path)}")
+    work_dir = os.path.abspath(env_path) if env_path is not None else "None (in-memory)"
+    logging.info("Working directory: %s", work_dir)
 
     # Still registered: the graceful path below covers a signal or a normal
     # exit, this covers the ones that never unwind through it. The drain is

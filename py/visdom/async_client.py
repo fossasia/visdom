@@ -993,6 +993,7 @@ _PROXIED = frozenset(
         "get_env_state",
         "get_tags",
         "get_window_data",
+        "get_window_history",
         "gif",
         "graph",
         "heatmap",
