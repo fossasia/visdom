@@ -104,6 +104,9 @@ logger = logging.getLogger(__name__)
 
 _MAX_SAFE_FLOAT_INT = 1 << 53
 _INVALID_ID_DECIMAL = object()
+_JSON_WS = " \t\r\n"
+_NUMBER_CHARS = set("0123456789+-eE.")
+_JSON_STRUCTURAL_RE = re.compile(r'["{}\[\]]')
 
 
 def _parse_id_decimal(value):
@@ -114,6 +117,90 @@ def _parse_id_decimal(value):
         return _INVALID_ID_DECIMAL
 
 
+def _skip_json_value(text, idx):
+    """Advance past one valid JSON value starting at ``idx``."""
+    length = len(text)
+    if idx >= length:
+        return length
+    ch = text[idx]
+    if ch == '"':
+        _, idx = json.decoder.scanstring(text, idx + 1)
+        return idx
+    if ch in "{[":
+        depth = 1
+        idx += 1
+        while depth:
+            match = _JSON_STRUCTURAL_RE.search(text, idx)
+            if match is None:
+                return length
+            tok = match.group()
+            idx = match.end()
+            if tok == '"':
+                _, idx = json.decoder.scanstring(text, idx)
+            elif tok in "{[":
+                depth += 1
+            else:
+                depth -= 1
+        return idx
+    while idx < length and text[idx] not in ",}] \t\r\n":
+        idx += 1
+    return idx
+
+
+def _extract_top_level_float_literals(text, fields):
+    """Parse Decimal values only for top-level JSON float IDs."""
+    raw_values = {}
+    length = len(text)
+    idx = 0
+    while idx < length and text[idx] in _JSON_WS:
+        idx += 1
+    if idx >= length or text[idx] != "{":
+        return raw_values
+    idx += 1
+    while idx < length:
+        while idx < length and text[idx] in _JSON_WS:
+            idx += 1
+        if idx >= length or text[idx] != '"':
+            break
+        key, idx = json.decoder.scanstring(text, idx + 1)
+        while idx < length and text[idx] in _JSON_WS:
+            idx += 1
+        if idx >= length or text[idx] != ":":
+            break
+        idx += 1
+        while idx < length and text[idx] in _JSON_WS:
+            idx += 1
+        if (
+            key in fields
+            and idx < length
+            and (
+                text[idx] in "0123456789"
+                or (
+                    text[idx] == "-"
+                    and idx + 1 < length
+                    and text[idx + 1] in "0123456789"
+                )
+            )
+        ):
+            start = idx
+            while idx < length and text[idx] in _NUMBER_CHARS:
+                idx += 1
+            literal = text[start:idx]
+            if "." in literal or "e" in literal or "E" in literal:
+                raw_values[key] = _parse_id_decimal(literal)
+            else:
+                raw_values.pop(key, None)
+        else:
+            idx = _skip_json_value(text, idx)
+        while idx < length and text[idx] in _JSON_WS:
+            idx += 1
+        if idx < length and text[idx] == ",":
+            idx += 1
+            continue
+        break
+    return raw_values
+
+
 def _check_id_float_precision(body, args, fields=("win", "eid")):
     """Reject JSON float ID literals that lose precision in IEEE-754."""
     float_fields = [field for field in fields if isinstance(args.get(field), float)]
@@ -121,7 +208,7 @@ def _check_id_float_precision(body, args, fields=("win", "eid")):
         return
     try:
         text = tornado.escape.to_basestring(body)
-        raw_args = json.loads(text, parse_float=_parse_id_decimal)
+        raw_args = _extract_top_level_float_literals(text, set(float_fields))
     except (ValueError, TypeError, RecursionError) as error:
         raise tornado.web.HTTPError(
             400, reason="request body must be valid JSON"
@@ -1645,13 +1732,24 @@ class CloseHandler(BaseHandler):
         if win is None:
             env = await scalar_history.settled_env(handler, eid, None)
         else:
-            pre_env = await ensure_env_loaded(handler, eid)
-            if pre_env is None:
-                return
-            lock_win = _resolve_win_key(pre_env["jsons"], win, allow_empty=True)
-            if lock_win not in pre_env["jsons"]:
-                lock_win = _canonical_win_key(win)
-            env = await scalar_history.settled_env(handler, eid, lock_win)
+            settled_keys = set()
+            while True:
+                pre_env = await ensure_env_loaded(handler, eid)
+                if pre_env is None:
+                    return
+                lock_win = _resolve_win_key(pre_env["jsons"], win, allow_empty=True)
+                if lock_win not in pre_env["jsons"]:
+                    lock_win = _canonical_win_key(win)
+                env = await scalar_history.settled_env(handler, eid, lock_win)
+                if env is None:
+                    return
+                win_key = _resolve_win_key(env["jsons"], win, allow_empty=True)
+                if win_key == lock_win or win_key not in env["jsons"]:
+                    break
+                if win_key in settled_keys or lock_win in settled_keys:
+                    env = await scalar_history.settled_env(handler, eid, None)
+                    break
+                settled_keys.add(lock_win)
         if env is None:
             return
         if win is None:
@@ -3260,7 +3358,10 @@ class TagsHandler(BaseHandler):
             )
 
         if action == "get":
-            eid = extract_eid(args) if args.get("eid") is not None else None
+            raw_eid = args.get("eid")
+            if raw_eid is not None and not isinstance(raw_eid, str):
+                raise tornado.web.HTTPError(400, reason="invalid required field: 'eid'")
+            eid = extract_eid(args) if raw_eid is not None else None
             await TagsHandler._write_tags(handler, eid)
             return
 
@@ -3284,6 +3385,9 @@ class TagsHandler(BaseHandler):
         if "tags" not in args:
             raise tornado.web.HTTPError(400, reason="'tags' is required for set action")
 
+        raw_eid = args.get("eid")
+        if raw_eid is not None and not isinstance(raw_eid, str):
+            raise tornado.web.HTTPError(400, reason="invalid required field: 'eid'")
         eid = extract_eid(args)
         append = args.get("append", False)
         try:

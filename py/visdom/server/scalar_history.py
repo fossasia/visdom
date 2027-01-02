@@ -103,6 +103,7 @@ async def settled_env(handler, eid, win=None):
                         max_order = _lock_sort_key(lk)
             if not restart:
                 break
+            await asyncio.sleep(0)
     if handler.state.get(eid) is env:
         return env
 
@@ -341,18 +342,22 @@ async def write_if_archived(
                 await _publish_replot(handler, eid, pane, old)
             else:
                 env_jsons = handler.state[eid]["jsons"]
+                target_key_out = win
                 if lookup_key != win and lookup_key in env_jsons:
-                    env_jsons.pop(lookup_key, None)
-                    pane["id"] = win
-                    if "i" not in pane:
-                        pane["i"] = (
-                            max(
-                                (w.get("i", -1) for w in env_jsons.values()),
-                                default=-1,
+                    if patch:
+                        env_jsons.pop(lookup_key, None)
+                        pane["id"] = win
+                        if "i" not in pane:
+                            pane["i"] = (
+                                max(
+                                    (w.get("i", -1) for w in env_jsons.values()),
+                                    default=-1,
+                                )
+                                + 1
                             )
-                            + 1
-                        )
-                env_jsons[win] = pane
+                    else:
+                        target_key_out = lookup_key
+                env_jsons[target_key_out] = pane
                 update_handler.publish_update(handler, args, eid, pane, patch)
             return True
 

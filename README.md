@@ -1778,7 +1778,7 @@ Arguments:
 
 #### vis.win_exists
 
-This function returns a bool indicating whether or not a window `win` (string — `""` allowed and matched verbatim, whitespace-only strings return HTTP 400 — safe finite number, or `None`; `None` always returns `False`) exists on the server already. Invalid request bodies or window/environment IDs return HTTP 400. Returns None if something went wrong.
+This function returns a bool indicating whether or not a window `win` (string — `""` allowed and matched verbatim, whitespace-only strings return HTTP 400 — or finite number; float values are bounded to `|x| <= 2**53`. Raw HTTP `POST /win_exists` with `win: null` returns `false`, while the Python client requires `win is not None`) exists on the server already. Invalid request bodies or window/environment IDs return HTTP 400. Returns None if something went wrong.
 
 Optional arguments:
 - `env`: Environment to search for the window in. Default is `None`.

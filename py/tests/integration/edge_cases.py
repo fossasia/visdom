@@ -2553,6 +2553,173 @@ class TestArchivedHistoryNumericWinCompat(VisdomHTTPTestCase):
 
         asyncio.run(_run())
 
+    def test_tags_handler_rejects_non_string_eid(self):
+        """TagsHandler rejects numeric eids with 400 (matching openapi.yaml)."""
+        for payload in (
+            {"action": "get", "eid": 123},
+            {"action": "get", "eid": 1.0000000000000000001},
+            {"action": "set", "eid": 123, "tags": {"k": "v"}},
+            {"action": "set", "eid": 1.0000000000000000001, "tags": {"k": "v"}},
+        ):
+            resp = self.post_json("/experiments/tags", payload)
+            self.assertEqual(resp.code, 400, payload)
+
+    def test_float_precision_check_only_parses_top_level_id_literals(self):
+        """_check_id_float_precision skips nested arrays/strings instead of full Decimal re-parse."""
+        from unittest.mock import patch
+        from visdom.server.handlers import web_handlers
+
+        calls = []
+        orig = web_handlers._parse_id_decimal
+
+        def _spy(value):
+            calls.append(value)
+            return orig(value)
+
+        with patch.object(web_handlers, "_parse_id_decimal", _spy):
+            resp_ok = self.post_json(
+                "/events",
+                {
+                    "eid": "float_scan_env",
+                    "win": 1.0,
+                    "data": [
+                        {
+                            "type": "scatter",
+                            "x": [i + 0.5 for i in range(200)],
+                            "y": [i + 0.25 for i in range(200)],
+                            "name": '{"win": 1.0000000000000000001}',
+                        }
+                    ],
+                },
+            )
+        self.assertEqual(resp_ok.code, 200)
+        self.assertEqual(calls, ["1.0"])
+
+        # Escaped top-level key name is still caught and rejected with 400.
+        raw_escaped = (
+            b'{"eid": "float_scan_env", "\\u0077in": 1.0000000000000000001,'
+            b' "data": [{"type": "text", "content": "x"}]}'
+        )
+        resp_bad = self.fetch(
+            "/events",
+            method="POST",
+            body=raw_escaped,
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(resp_bad.code, 400)
+
+        # Duplicate keys after -Infinity must not stop scanning early.
+        for dup_body, route in (
+            (
+                b'{"win": -Infinity, "win": 1.00000000000000001, "eid": "float_scan_env", '
+                b'"data": [{"type": "text", "content": "hi"}]}',
+                "/events",
+            ),
+            (
+                b'{"eid": -Infinity, "eid": 1.00000000000000001, "win": "w1"}',
+                "/win_exists",
+            ),
+        ):
+            resp_dup = self.fetch(
+                route,
+                method="POST",
+                body=dup_body,
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(resp_dup.code, 400, dup_body)
+
+    def test_close_handler_resettles_when_legacy_key_migrates_concurrently(self):
+        """CloseHandler re-settles on the new key if legacy 19 migrates to '19' mid-await."""
+        import asyncio
+        import types
+        from unittest.mock import patch
+        from visdom.server import scalar_history
+        from visdom.server.handlers.web_handlers import CloseHandler
+
+        eid = "close_resettle_env"
+        self._app.state[eid] = {
+            "jsons": {19: {"id": 19, "type": "text", "content": "old", "i": 0}},
+            "reload": {},
+        }
+        seen_wins = []
+        orig_settled = scalar_history.settled_env
+
+        async def _fake_settled(handler, target_eid, target_win=None):
+            seen_wins.append(target_win)
+            if len(seen_wins) == 1:
+                pane = handler.state[target_eid]["jsons"].pop(19)
+                pane["id"] = "19"
+                handler.state[target_eid]["jsons"]["19"] = pane
+            return await orig_settled(handler, target_eid, target_win)
+
+        async def _fake_push(handler, target_eid, panes):
+            return len(panes)
+
+        async def _run():
+            handler = types.SimpleNamespace(
+                state=self._app.state,
+                storage=self._app.storage,
+                subs=self._app.subs,
+                sources=self._app.sources,
+                env_path=self._app.env_path,
+                history_locks=self._app.server_state.history_locks,
+                deleting_envs={},
+                env_delete_watches={},
+                dirty_envs={},
+                mark_dirty=lambda _e: None,
+                write_text=lambda _t: None,
+                write_json=lambda _d: None,
+            )
+            with (
+                patch.object(scalar_history, "settled_env", _fake_settled),
+                patch(
+                    "visdom.server.handlers.web_handlers.push_deleted_many_off_loop",
+                    _fake_push,
+                ),
+            ):
+                await CloseHandler.wrap_func(handler, {"eid": eid, "win": 19})
+
+        asyncio.run(_run())
+        self.assertEqual(seen_wins, [19, "19"])
+        self.assertNotIn("19", self._app.state[eid]["jsons"])
+        self.assertNotIn(19, self._app.state[eid]["jsons"])
+
+    def test_archived_noop_append_does_not_migrate_legacy_key(self):
+        """Empty-patch archived append leaves legacy int key in place (no silent migration)."""
+        from unittest.mock import patch
+        from visdom.server.handlers.web_handlers import UpdateHandler
+
+        eid = "noop_arch_legacy"
+        resp_create = self.post_json(
+            "/events",
+            {
+                "eid": eid,
+                "win": "35",
+                "opts": {"archive_history": True, "max_points": 2},
+                "data": [{"type": "scatter", "x": [1], "y": [10], "name": "s"}],
+            },
+        )
+        self.assertEqual(resp_create.code, 200)
+        pane = self._app.state[eid]["jsons"].pop("35")
+        pane["id"] = 35
+        self._app.state[eid]["jsons"][35] = pane
+
+        with patch.object(UpdateHandler, "update_packet", lambda p, *a, **kw: (p, [])):
+            resp_noop = self.post_json(
+                "/update",
+                {
+                    "eid": eid,
+                    "win": "35",
+                    "append": True,
+                    "data": [
+                        {"type": "scatter", "x": [None], "y": [None], "name": "s"}
+                    ],
+                },
+            )
+        self.assertEqual(resp_noop.code, 200)
+        self.assertIn(35, self.panes(eid))
+        self.assertNotIn("35", self.panes(eid))
+
 
 if __name__ == "__main__":
     unittest.main()
