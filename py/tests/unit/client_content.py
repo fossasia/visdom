@@ -1224,6 +1224,73 @@ def test_embeddings_point_carries_group_label_and_index(offline_client):
     assert first["group"] == 0
 
 
+class _SeriesLike:
+    """Looks items up by index, like a pandas Series, which CI does not install."""
+
+    def __init__(self, values, index):
+        self._values = values
+        self._by_index = dict(zip(index, values))
+
+    def __getitem__(self, key):
+        return self._by_index[key]
+
+    def __iter__(self):
+        return iter(self._values)
+
+    def __len__(self):
+        return len(self._values)
+
+    def __array__(self, dtype=None, copy=None):
+        return np.array(self._values, dtype=dtype)
+
+
+@pytest.mark.parametrize(
+    "index",
+    [
+        pytest.param([2, 0, 1], id="shuffled"),
+        pytest.param([7, 3, 5], id="split"),
+    ],
+)
+def test_embeddings_reads_labels_by_position(offline_client, index):
+    """Labels follow the row order, in the first plot and after a lasso."""
+    offline_client.use_socket = True
+    labels = _SeriesLike(["zebra", "ant", "cat"], index)
+    with patch("visdom.do_tsne", return_value=TSNE_XY), patch.object(
+        offline_client, "_send", return_value="w"
+    ) as send:
+        offline_client.embeddings(FEATURES, labels, env="e")
+    points = send.call_args.args[0]["data"][0]["content"]["data"]
+    assert [point["label"] for point in points] == ["zebra", "ant", "cat"]
+    assert offline_client.win_data["w"]["labels"] is labels
+
+    handler = offline_client.event_handlers[("e", "w")][0]
+    with patch("visdom.do_tsne", return_value=TSNE_XY[:2]), patch.object(
+        offline_client, "_send"
+    ) as send:
+        handler({"target": "w", "event_type": "RegionSelected", "selectedIdxs": [2, 1]})
+    selected = send.call_args.args[0]["data"]["points"]
+    assert [point["label"] for point in selected] == ["cat", "ant"]
+
+
+def test_embeddings_lasso_uses_labels_edited_after_plotting(offline_client):
+    """The lasso reads the caller's labels when it happens, not when plotted."""
+    offline_client.use_socket = True
+    labels = [1, 2, 1]
+    with patch("visdom.do_tsne", return_value=TSNE_XY), patch.object(
+        offline_client, "_send", return_value="w"
+    ):
+        offline_client.embeddings(FEATURES, labels, env="e")
+    labels[0] = 2
+
+    handler = offline_client.event_handlers[("e", "w")][0]
+    with patch("visdom.do_tsne", return_value=TSNE_XY[:2]), patch.object(
+        offline_client, "_send"
+    ) as send:
+        handler({"target": "w", "event_type": "RegionSelected", "selectedIdxs": [0, 2]})
+    selected = send.call_args.args[0]["data"]["points"]
+    assert [point["label"] for point in selected] == [2, 1]
+
+
 def test_embeddings_reuses_the_win_id_from_the_loading_send(offline_client):
     with patch("visdom.do_tsne", return_value=TSNE_XY), patch.object(
         offline_client, "_send", return_value="assigned"
