@@ -10,10 +10,10 @@
 import React, { useEffect, useMemo, useRef } from 'react';
 
 import {
+  buildGroupedMetricSeries,
   HParamsMessage,
   plotAxisStyle,
   plotBaseLayout,
-  plotRevision,
   renderPlot,
   runColor,
   selectMetricSeries,
@@ -31,13 +31,81 @@ function missingNote(missing, metric) {
   return 'no ' + metric + ' logged by ' + who;
 }
 
+function groupedTraces(groups, metric) {
+  return groups.flatMap((group) => {
+    const color = runColor(group.colorIndex);
+    const rgb = color
+      .slice(1)
+      .match(/../g)
+      .map((channel) => parseInt(channel, 16));
+    const band = {
+      type: 'scatter',
+      mode: 'lines',
+      line: { color, width: 0 },
+      legendgroup: group.key,
+      showlegend: false,
+      hoverinfo: 'skip',
+      connectgaps: false,
+    };
+
+    // Plotly's tonexty fill can bridge null gaps, even with connectgaps off.
+    // Give each contiguous range of populated steps its own fill pair.
+    const bands = [];
+    let start = 0;
+    for (let end = 0; end <= group.x.length; end++) {
+      if (end < group.x.length && group.count[end] > 0) continue;
+      if (start < end) {
+        const x = group.x.slice(start, end);
+        bands.push(
+          { ...band, x, y: group.lower.slice(start, end) },
+          {
+            ...band,
+            x,
+            y: group.upper.slice(start, end),
+            fill: 'tonexty',
+            fillcolor: 'rgba(' + rgb.join(',') + ',0.18)',
+          }
+        );
+      }
+      start = end + 1;
+    }
+
+    return [
+      ...bands,
+      {
+        type: 'scatter',
+        mode: 'lines+markers',
+        name: group.label,
+        legendgroup: group.key,
+        x: group.x,
+        y: group.median,
+        customdata: group.count,
+        connectgaps: false,
+        line: { color, width: 2 },
+        marker: { color, size: 4 },
+        hovertemplate:
+          '%{fullData.name}<br>step %{x}<br>' +
+          metric +
+          ' median %{y}<br>runs %{customdata}<extra></extra>',
+      },
+    ];
+  });
+}
+
 var HParamsMetrics = (props) => {
-  const { records, columnRecords, metric, onMetric, cacheRef } = props;
-  const plotRef = useRef(null);
-  const { status, error, runs, metricKeys, refresh } = useExperimentMetrics(
+  const {
     records,
-    cacheRef
-  );
+    columnRecords,
+    metric,
+    onMetric,
+    cacheRef,
+    paramKeys,
+    groupBy,
+    onGroupBy,
+  } = props;
+  const plotRef = useRef(null);
+  const { status, error, runs, experiments, metricKeys, refresh } =
+    useExperimentMetrics(records, cacheRef);
 
   const colorIndex = useMemo(() => {
     const index = new Map();
@@ -57,41 +125,66 @@ var HParamsMetrics = (props) => {
     [runs, activeMetric, colorIndex]
   );
 
+  const activeGroup = (paramKeys || []).includes(groupBy) ? groupBy : '';
+  const {
+    groups,
+    included,
+    excluded,
+    missing: groupedMissing,
+  } = useMemo(
+    () =>
+      activeGroup
+        ? buildGroupedMetricSeries(
+            experiments,
+            records,
+            activeGroup,
+            activeMetric
+          )
+        : { groups: [], included: 0, excluded: 0, missing: [] },
+    [experiments, records, activeGroup, activeMetric]
+  );
+  const hasData = activeGroup
+    ? groups.some((group) => group.count.some((count) => count > 0))
+    : plotted.length > 0;
+
   const xLabel = useMemo(() => {
-    if (plotted.length === 0) return 'step';
+    if (activeGroup || plotted.length === 0) return 'step';
     const indexed = plotted.filter((run) => run.usesIndex).length;
     if (indexed === 0) return 'step';
     return indexed === plotted.length ? 'observation' : 'step / observation';
-  }, [plotted]);
+  }, [plotted, activeGroup]);
 
   usePlotResize(plotRef);
 
   useEffect(() => {
     const el = plotRef.current;
     if (!el || !window.Plotly) return;
-    if (plotted.length === 0 || !activeMetric) {
+    if (!hasData || !activeMetric) {
       window.Plotly.purge(el);
       return;
     }
 
-    const data = plotted.map((run) => ({
-      type: 'scatter',
-      mode: 'lines+markers',
-      name: run.label,
-      x: run.x,
-      y: run.y,
-      connectgaps: false,
-      line: { color: runColor(run.colorIndex), width: 1.6 },
-      marker: { color: runColor(run.colorIndex), size: 4 },
-      hovertemplate:
-        '%{fullData.name}<br>' +
-        xLabel +
-        ' %{x}<br>' +
-        activeMetric +
-        ' %{y}<extra></extra>',
-    }));
+    const data = activeGroup
+      ? groupedTraces(groups, activeMetric)
+      : plotted.map((run) => ({
+          type: 'scatter',
+          mode: 'lines+markers',
+          name: run.label,
+          x: run.x,
+          y: run.y,
+          connectgaps: false,
+          line: { color: runColor(run.colorIndex), width: 1.6 },
+          marker: { color: runColor(run.colorIndex), size: 4 },
+          hovertemplate:
+            '%{fullData.name}<br>' +
+            xLabel +
+            ' %{x}<br>' +
+            activeMetric +
+            ' %{y}<extra></extra>',
+        }));
 
-    const points = plotted.reduce((total, run) => total + run.x.length, 0);
+    // Plotly.react detects new immutable arrays without a fixed datarevision.
+    // Filtering or refreshing can change values while keeping the same shape.
     const layout = {
       ...plotBaseLayout(),
       margin: { l: 56, r: 16, t: 12, b: 44 },
@@ -106,15 +199,10 @@ var HParamsMetrics = (props) => {
       showlegend: true,
       legend: { font: { size: 10 } },
       hovermode: 'closest',
-      datarevision: plotRevision(
-        activeMetric,
-        plotted.map((run) => run.env_id).join('|'),
-        points
-      ),
     };
 
     renderPlot(el, data, layout, 'hparams_metrics.png');
-  }, [plotted, activeMetric, xLabel]);
+  }, [plotted, groups, activeGroup, hasData, activeMetric, xLabel]);
 
   if (records.length === 0) {
     return (
@@ -143,7 +231,10 @@ var HParamsMetrics = (props) => {
     );
   }
 
-  const note = missingNote(missing, activeMetric);
+  const note = missingNote(
+    activeGroup ? groupedMissing : missing,
+    activeMetric
+  );
 
   return (
     <div className="hparams-metrics-wrap">
@@ -164,9 +255,32 @@ var HParamsMetrics = (props) => {
             ))}
           </select>
         </label>
+        <label className="hparams-colorby">
+          group by
+          <select
+            className="hparams-metric-select"
+            value={activeGroup}
+            onChange={(e) => onGroupBy(e.target.value)}
+            disabled={!paramKeys || paramKeys.length === 0}
+            aria-label="Group metrics by parameter"
+          >
+            <option value="">Individual runs</option>
+            {(paramKeys || []).map((key) => (
+              <option key={key} value={key}>
+                {key}
+              </option>
+            ))}
+          </select>
+        </label>
         <span className="hparams-plot-note">
-          {plotted.length} of {records.length}{' '}
-          {records.length === 1 ? 'run' : 'runs'}
+          {activeGroup
+            ? groups.length + ' groups, ' + included
+            : plotted.length}{' '}
+          of {records.length} {records.length === 1 ? 'run' : 'runs'}
+          {activeGroup ? ' (median and middle 50%)' : ''}
+          {activeGroup && excluded > 0
+            ? ' (' + excluded + ' without parameter or logged steps)'
+            : ''}
           {note ? ' · ' + note : ''}
         </span>
         <button type="button" className="hparams-link-btn" onClick={refresh}>
@@ -176,9 +290,13 @@ var HParamsMetrics = (props) => {
       <div className="hparams-metrics-plot" ref={plotRef} />
       {status === 'loading' ? (
         <div className="hparams-plot-overlay">Loading metric history…</div>
-      ) : plotted.length === 0 && activeMetric ? (
+      ) : !hasData && activeMetric ? (
         <div className="hparams-plot-overlay">
-          No run logged {activeMetric} yet.
+          {activeGroup
+            ? groups.length > 0
+              ? 'No finite metric values at the logged steps.'
+              : 'No selected runs have this parameter and logged steps.'
+            : 'No run logged ' + activeMetric + ' yet.'}
         </div>
       ) : null}
     </div>

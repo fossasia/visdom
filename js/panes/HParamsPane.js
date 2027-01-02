@@ -94,6 +94,7 @@ var HParamsPane = (props) => {
   const [parcoordsDims, setParcoordsDims] = useState(null);
   const [parcoordsColorBy, setParcoordsColorBy] = useState(null);
   const [metricsKey, setMetricsKey] = useState(null);
+  const [metricsGroupBy, setMetricsGroupBy] = useState('');
   const metricsCache = useRef(null);
   const historyRequest = useRef(null);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -258,6 +259,8 @@ var HParamsPane = (props) => {
           records={selectedRecords}
           metric={metricsKey}
           onMetric={setMetricsKey}
+          groupBy={metricsGroupBy}
+          onGroupBy={setMetricsGroupBy}
           cacheRef={metricsCache}
         />
       );

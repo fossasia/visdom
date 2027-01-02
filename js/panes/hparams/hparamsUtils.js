@@ -621,6 +621,101 @@ export function selectMetricSeries(runs, metricKey, colorIndex) {
   return { plotted, missing };
 }
 
+// Linear quantiles of the sorted observations at a single logged step.
+function metricQuantile(sorted, q) {
+  const position = (sorted.length - 1) * q;
+  const lower = Math.floor(position);
+  const upper = Math.ceil(position);
+  const weight = position - lower;
+  return sorted[lower] * (1 - weight) + sorted[upper] * weight;
+}
+
+export function buildGroupedMetricSeries(
+  experiments,
+  records,
+  paramKey,
+  metricKey
+) {
+  const recordsById = new Map(records.map((record) => [record.env_id, record]));
+  const byValue = new Map();
+  let included = 0;
+  let excluded = 0;
+  const missing = [];
+
+  (experiments || []).forEach((exp) => {
+    if (!exp) return;
+    const record = recordsById.get(exp.env_id);
+    if (!record) return;
+
+    // Group from raw observations, before the individual chart drops runs
+    // without finite values or switches mixed-step runs to observation indices.
+    const observations = (exp.metrics || []).filter(
+      (obs) => obs && obs.key === metricKey
+    );
+    if (observations.length === 0) {
+      missing.push(runLabel(exp));
+      return;
+    }
+
+    // Each run contributes at most one value per logged step (last one wins).
+    // Unnumbered observations never acquire synthetic step numbers.
+    const byStep = new Map();
+    observations.forEach((obs) => {
+      if (isNumeric(obs.step)) {
+        byStep.set(obs.step, isNumeric(obs.value) ? obs.value : null);
+      }
+    });
+
+    const params = record.params;
+    const value =
+      params && Object.prototype.hasOwnProperty.call(params, paramKey)
+        ? params[paramKey]
+        : undefined;
+    if (byStep.size === 0 || isMissing(value)) {
+      excluded += 1;
+      return;
+    }
+
+    included += 1;
+    const key = valueKey(value);
+    if (!byValue.has(key)) {
+      byValue.set(key, {
+        key,
+        label: paramKey + '=' + valueKey(value),
+        colorIndex: byValue.size,
+        byStep: new Map(),
+      });
+    }
+    const group = byValue.get(key);
+    byStep.forEach((observation, step) => {
+      // Keep logged steps even when every run has a non-finite value.
+      if (!group.byStep.has(step)) group.byStep.set(step, []);
+      if (isNumeric(observation)) group.byStep.get(step).push(observation);
+    });
+  });
+
+  const groups = Array.from(byValue.values()).map((group) => {
+    const { byStep, ...info } = group;
+    const x = Array.from(byStep.keys()).sort((a, b) => a - b);
+    const median = [];
+    const lower = [];
+    const upper = [];
+    const count = [];
+
+    x.forEach((step) => {
+      const values = byStep.get(step).sort((a, b) => a - b);
+      median.push(values.length ? metricQuantile(values, 0.5) : null);
+      lower.push(values.length ? metricQuantile(values, 0.25) : null);
+      upper.push(values.length ? metricQuantile(values, 0.75) : null);
+      count.push(values.length);
+    });
+
+    return { ...info, x, median, lower, upper, count };
+  });
+
+  return { groups, included, excluded, missing };
+}
+
 export const StatusBadge = ({ status }) =>
   status ? (
     <span className={'hparams-run-status hparams-status-' + status}>
@@ -1125,6 +1220,7 @@ export function useExperimentMetrics(records, cacheRef) {
     status: state.status,
     error: state.error,
     runs: parsed.runs,
+    experiments: state.experiments,
     metricKeys: parsed.metricKeys,
     refresh,
   };
