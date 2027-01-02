@@ -892,10 +892,19 @@ class TestValidateDelay(unittest.TestCase):
             validate_delay(float("nan"))
 
     def test_overflowing_int_raises(self):
-        for value in (10**400, -(10**400), 10**5000, -(10**5000)):
+        for value, expected_substr in (
+            (10**400, "got {0}".format(10**400)),
+            (-(10**400), "got {0}".format(-(10**400))),
+            (10**5000, "got <int>"),
+            (-(10**5000), "got <int>"),
+        ):
             with self.subTest(value_bit_length=value.bit_length()):
-                with self.assertRaisesRegex(ValueError, "finite number of seconds"):
+                with self.assertRaises(ValueError) as ctx:
                     validate_delay(value)
+                self.assertIn(
+                    "delay must be a finite number of seconds, " + expected_substr,
+                    str(ctx.exception),
+                )
 
     def test_json_decoded_infinity_and_nan_tokens_are_rejected(self):
         """Python's json module accepts the bare Infinity/-Infinity/NaN

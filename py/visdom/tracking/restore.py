@@ -174,8 +174,12 @@ def validate_delay(delay: Optional[float]) -> Optional[float]:
     try:
         value = float(delay)
     except OverflowError:
+        try:
+            rendered = repr(delay)
+        except ValueError:
+            rendered = "<int>"
         raise ValueError(
-            "delay must be a finite number of seconds (too large to convert to float)"
+            "delay must be a finite number of seconds, got {0}".format(rendered)
         ) from None
     if not math.isfinite(value):
         raise ValueError(
