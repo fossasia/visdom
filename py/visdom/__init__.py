@@ -7020,7 +7020,7 @@ class Visdom(object):
         if hasattr(X, "dtype") and np.issubdtype(X.dtype, np.number):
             X = X.astype(float).tolist()
         elif hasattr(X, "dtype") and np.issubdtype(X.dtype, np.datetime64):
-            X = X.astype(str).tolist()
+            X = _dates_to_text(X).tolist()
             inferred_xtype = "date"
         elif hasattr(X, "dtype") and np.issubdtype(X.dtype, np.character):
             X = X.astype(str).tolist()
@@ -7031,9 +7031,7 @@ class Visdom(object):
             isinstance(val, (datetime.date, datetime.datetime, np.datetime64))
             for val in X
         ):
-            X = [
-                val.isoformat() if hasattr(val, "isoformat") else str(val) for val in X
-            ]
+            X = _dates_to_text(X).tolist()
             inferred_xtype = "date"
         elif all(isinstance(val, str) for val in X):
             X = [str(val) for val in X]
