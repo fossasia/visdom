@@ -247,6 +247,106 @@ def test_eval_metric_shares_the_train_window(args):
     assert appended.kwargs["update"] == "append"
 
 
+@pytest.mark.parametrize("value", [torch.tensor([0.5, 0.4]), torch.tensor([])])
+def test_non_scalar_tensor_metric_is_skipped(args, value):
+    viz = _mock_viz()
+    callback = VisdomCallback(viz, env="run")
+
+    _log(callback, args, {"loss": value})
+
+    viz.line.assert_not_called()
+
+
+def test_single_element_tensor_metric_is_plotted(args):
+    viz = _mock_viz()
+    callback = VisdomCallback(viz, env="run")
+
+    _log(callback, args, {"loss": torch.tensor([0.5])})
+
+    viz.line.assert_called_once()
+    assert viz.line.call_args.kwargs["Y"] == [0.5]
+
+
+def test_non_scalar_tensor_does_not_skip_valid_metric(args):
+    viz = _mock_viz()
+    callback = VisdomCallback(viz, env="run")
+
+    _log(callback, args, {"vector": torch.tensor([0.5, 0.4]), "loss": 0.5})
+
+    viz.line.assert_called_once()
+    assert viz.line.call_args.kwargs["opts"]["title"] == "loss"
+    assert viz.line.call_args.kwargs["Y"] == [0.5]
+
+
+def test_non_scalar_tensor_is_skipped_without_matching_error_text(args):
+    class FakeTensor:
+        def numel(self):
+            return 2
+
+        def __float__(self):
+            raise RuntimeError("some other wording")
+
+    viz = _mock_viz()
+    callback = VisdomCallback(viz, env="run")
+
+    _log(callback, args, {"loss": FakeTensor()})
+
+    viz.line.assert_not_called()
+
+
+def test_unrelated_float_runtime_error_propagates(args):
+    class BrokenFloat:
+        def __float__(self):
+            raise RuntimeError("boom")
+
+    callback = VisdomCallback(_mock_viz(), env="run")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        _log(callback, args, {"loss": BrokenFloat()})
+
+
+@pytest.mark.parametrize("value", [torch.tensor(1.0 + 2.0j), torch.tensor([1.0 + 2.0j])])
+def test_complex_tensor_metric_does_not_skip_valid_metric(args, value):
+    viz = _mock_viz()
+    callback = VisdomCallback(viz, env="run")
+
+    _log(callback, args, {"complex_loss": value, "loss": 0.5})
+
+    viz.line.assert_called_once()
+    assert viz.line.call_args.kwargs["opts"]["title"] == "loss"
+    assert viz.line.call_args.kwargs["Y"] == [0.5]
+
+
+def test_large_number_metric_does_not_skip_valid_metric(args):
+    viz = _mock_viz()
+    callback = VisdomCallback(viz, env="run")
+
+    _log(callback, args, {"huge_loss": 10**400, "loss": 0.5})
+
+    viz.line.assert_called_once()
+    assert viz.line.call_args.kwargs["opts"]["title"] == "loss"
+    assert viz.line.call_args.kwargs["Y"] == [0.5]
+
+
+def test_broken_numel_does_not_skip_valid_metric(args):
+    class BrokenNumel:
+        def numel(self, required):
+            return required
+
+    viz = _mock_viz()
+    callback = VisdomCallback(viz, env="run")
+
+    _log(
+        callback,
+        args,
+        {"bad_loss": BrokenNumel(), "tensor": torch.Tensor, "loss": 0.5},
+    )
+
+    viz.line.assert_called_once()
+    assert viz.line.call_args.kwargs["opts"]["title"] == "loss"
+    assert viz.line.call_args.kwargs["Y"] == [0.5]
+
+
 def test_end_of_training_summary_is_recorded_but_not_plotted(args):
     viz = _mock_viz()
     callback = VisdomCallback(viz, env="run", params={})

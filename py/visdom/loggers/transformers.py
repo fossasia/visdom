@@ -207,9 +207,25 @@ class VisdomCallback(TrainerCallback):
         for key, value in logs.items():
             if key == "epoch":
                 continue
+            numel = getattr(value, "numel", None)
+            if callable(numel):
+                try:
+                    count = numel()
+                except Exception:
+                    count = None
+                if isinstance(count, int) and not isinstance(count, bool):
+                    if count != 1:
+                        continue
+            is_complex = getattr(value, "is_complex", None)
+            if callable(is_complex):
+                try:
+                    if is_complex() is True:
+                        continue
+                except Exception:
+                    pass
             try:
                 metrics[key] = float(value)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
         if not metrics:
             return
