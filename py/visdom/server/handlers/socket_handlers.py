@@ -241,6 +241,14 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                     "pane_data": p_data,
                 }
                 send_to_sources(self, event)
+                if p_data is not None and msg["data"] not in env["jsons"]:
+                    # A pane written back under this id during the undo write is
+                    # a new one, so it stays open.
+                    broadcast(
+                        self,
+                        json.dumps({"command": "close", "data": msg["data"]}),
+                        eid,
+                    )
                 broadcast_undo_state(self, eid, self.storage, undo_count)
 
         elif cmd == "undo":

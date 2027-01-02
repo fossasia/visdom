@@ -307,8 +307,9 @@ export function buildLatexTableSnippet(style, meta = {}) {
 
 function legacyCopyToClipboard(text) {
   return new Promise((resolve, reject) => {
+    let textarea;
     try {
-      const textarea = document.createElement('textarea');
+      textarea = document.createElement('textarea');
       textarea.value = text;
       textarea.style.position = 'fixed';
       textarea.style.top = '-1000px';
@@ -320,11 +321,14 @@ function legacyCopyToClipboard(text) {
       textarea.select();
       textarea.setSelectionRange(0, textarea.value.length);
       const successful = document.execCommand('copy');
-      document.body.removeChild(textarea);
       if (successful) resolve();
       else reject(new Error('document.execCommand("copy") returned false'));
     } catch (err) {
       reject(err);
+    } finally {
+      if (textarea && textarea.parentNode) {
+        textarea.parentNode.removeChild(textarea);
+      }
     }
   });
 }
