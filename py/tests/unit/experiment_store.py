@@ -1043,3 +1043,69 @@ def test_lazy_metric_list_equality_tracks_edits_to_appended_metrics():
 
     added_a.value = 0.5
     assert exp_a.metrics == exp_b.metrics
+
+
+def test_read_one_experiment_treats_resident_env_without_experiment_as_authoritative(
+    store,
+):
+    """A loaded resident env with no experiment must not fall back to stale disk data."""
+    import asyncio
+    from concurrent.futures import Future
+
+    from visdom.server.handlers.web_handlers import _read_one_experiment
+
+    stale = Experiment(env_id="run1")
+    stale.set_tag("owner", "alice")
+    store.save_env("run1", {"jsons": {}, "reload": {}, "experiment": stale.to_dict()})
+
+    class _SyncExecutor:
+        def submit(self, fn, *args):
+            fut = Future()
+            fut.set_result(fn(*args))
+            return fut
+
+    class _Handler:
+        def __init__(self, state):
+            self.state = state
+            self.storage = store
+            self.storage_executor = _SyncExecutor()
+
+    resident_empty = _Handler({"run1": {"jsons": {}, "reload": {}}})
+    assert asyncio.run(_read_one_experiment(resident_empty, "run1")) is None
+
+    unloaded = _Handler({"run1": LazyEnvData(store, "run1")})
+    fallback = asyncio.run(_read_one_experiment(unloaded, "run1"))
+    assert fallback is not None and tags_to_mapping(fallback.tags)["owner"] == "alice"
+
+
+def test_tags_experiment_map_drops_stale_disk_entry_for_resident_empty_env(store):
+    """TagsHandler._experiment_map omits envs loaded in memory without experiment data."""
+    import asyncio
+    from concurrent.futures import Future
+
+    from visdom.server.handlers.web_handlers import TagsHandler
+
+    stale = Experiment(env_id="run1")
+    stale.set_tag("owner", "alice")
+    store.save_env("run1", {"jsons": {}, "reload": {}, "experiment": stale.to_dict()})
+    keep = Experiment(env_id="run2")
+    keep.set_tag("owner", "bob")
+    store.save_env("run2", {"jsons": {}, "reload": {}, "experiment": keep.to_dict()})
+
+    class _SyncExecutor:
+        def submit(self, fn, *args):
+            fut = Future()
+            fut.set_result(fn(*args))
+            return fut
+
+    class _Handler:
+        state = {
+            "run1": {"jsons": {}, "reload": {}},
+            "run2": LazyEnvData(store, "run2"),
+        }
+        storage = store
+        storage_executor = _SyncExecutor()
+
+    result = asyncio.run(TagsHandler._experiment_map(_Handler()))
+    assert "run1" not in result
+    assert "run2" in result and tags_to_mapping(result["run2"].tags)["owner"] == "bob"

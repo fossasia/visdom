@@ -2929,9 +2929,7 @@ async def _read_one_experiment(handler, eid):
     """
     env = handler.state.get(eid)
     if env is not None and not (isinstance(env, LazyEnvData) and not env.is_loaded):
-        experiment = _experiment_from_env(eid, env)
-        if experiment is not None:
-            return experiment
+        return _experiment_from_env(eid, env)
     return await run_on_storage_executor(
         handler, _read_stored_experiment, handler.storage, eid
     )
@@ -2960,6 +2958,8 @@ class TagsHandler(BaseHandler):
             experiment = _experiment_from_env(eid, env)
             if experiment is not None:
                 experiments[eid] = experiment
+            else:
+                experiments.pop(eid, None)
         return experiments
 
     @staticmethod
