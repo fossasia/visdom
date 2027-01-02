@@ -312,6 +312,146 @@ class TestTrackedVisdomAutoLogging(unittest.TestCase):
         self.assertEqual(result, "loss")  # plot call still succeeded
         run.finish()
 
+    def test_record_data_chains_existing_on_send_hook_and_clears_buffer(self):
+        """record_data must still invoke a pre-existing vis._on_send hook,
+        restore it afterwards, and release _captured_calls after the call."""
+        run = RunTracker("exp", out_dir=self.out_dir, record_data=True)
+        tvis = run.track(self.vis)
+
+        seen = []
+
+        def existing_hook(msg, endpoint):
+            seen.append((endpoint, msg.get("win")))
+
+        self.vis._on_send = existing_hook
+        with patch.object(self.vis, "_handle_post", return_value="loss"):
+            tvis.line(X=np.array([0]), Y=np.array([1.0]), win="loss")
+
+        self.assertIs(self.vis._on_send, existing_hook)
+        self.assertIsNone(tvis._captured_calls)
+        self.assertEqual(seen, [("events", "loss")])
+
+        updates = self._plot_update_events(run)
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(len(updates[0]["data"]["calls"]), 1)
+        run.finish()
+
+    def test_record_data_clears_buffer_and_restores_hook_on_plot_error(self):
+        """If the plot call raises while record_data=True, _captured_calls is
+        cleared and the previous _on_send hook is restored."""
+        run = RunTracker("exp", out_dir=self.out_dir, record_data=True)
+        tvis = run.track(self.vis)
+
+        existing_hook = Mock()
+        self.vis._on_send = existing_hook
+
+        def failing_post(*args, **kwargs):
+            raise RuntimeError("boom")
+
+        with patch.object(self.vis, "_handle_post", side_effect=failing_post):
+            with self.assertRaises(RuntimeError):
+                tvis.line(X=np.array([0]), Y=np.array([1.0]), win="loss")
+
+        self.assertIs(self.vis._on_send, existing_hook)
+        self.assertIsNone(tvis._captured_calls)
+        existing_hook.assert_called_once()
+        run.finish()
+
+    def test_record_data_nested_tracked_plot_does_not_deadlock_or_mix_calls(self):
+        """A user _on_send hook triggering another tracked plot on the same
+        client must not deadlock or mix its captured calls into the outer event."""
+        run = RunTracker("exp", out_dir=self.out_dir, record_data=True)
+        tvis = run.track(self.vis)
+
+        triggered = False
+        seen = []
+
+        def nested_hook(msg, endpoint):
+            nonlocal triggered
+            seen.append((endpoint, msg.get("win")))
+            if not triggered:
+                triggered = True
+                tvis.bar(X=np.array([1, 2]), win="nested")
+
+        self.vis._on_send = nested_hook
+        try:
+            with patch.object(
+                self.vis,
+                "_handle_post",
+                side_effect=lambda url, data=None, **kw: json.loads(data).get("win"),
+            ):
+                tvis.line(X=np.array([0]), Y=np.array([1.0]), win="outer")
+
+            self.assertIs(self.vis._on_send, nested_hook)
+            self.assertIsNone(tvis._captured_calls)
+            self.assertEqual(seen, [("events", "outer"), ("events", "nested")])
+
+            updates = self._plot_update_events(run)
+            by_win = {e["data"]["win"]: e["data"]["calls"] for e in updates}
+            self.assertEqual(sorted(by_win.keys()), ["nested", "outer"])
+            self.assertEqual([c["msg"]["win"] for c in by_win["outer"]], ["outer"])
+            self.assertEqual([c["msg"]["win"] for c in by_win["nested"]], ["nested"])
+        finally:
+            run.finish()
+
+    def test_record_data_does_not_restore_hook_removed_during_call(self):
+        """If the user hook removes or replaces vis._on_send during the call,
+        TrackedVisdom must not overwrite it with the stale previous hook."""
+        run = RunTracker("exp", out_dir=self.out_dir, record_data=True)
+        tvis = run.track(self.vis)
+
+        def self_removing_hook(msg, endpoint):
+            self.vis._on_send = None
+
+        self.vis._on_send = self_removing_hook
+        with patch.object(self.vis, "_handle_post", return_value="loss"):
+            tvis.line(X=np.array([0]), Y=np.array([1.0]), win="loss")
+
+        self.assertIsNone(self.vis._on_send)
+        self.assertIsNone(tvis._captured_calls)
+        run.finish()
+
+    def test_record_data_captures_all_sends_when_hook_removes_itself(self):
+        """A multi-send plot (like embeddings) must still capture later sends
+        when a user _on_send hook removes itself on the first send, while
+        respecting the hook's removal afterwards."""
+        run = RunTracker("exp", out_dir=self.out_dir, record_data=True)
+        tvis = run.track(self.vis)
+
+        hook_calls = []
+
+        def self_removing_hook(msg, endpoint):
+            hook_calls.append(endpoint)
+            self.vis._on_send = None
+
+        self.vis._on_send = self_removing_hook
+        try:
+            with (
+                patch.object(self.vis, "register_event_handler"),
+                patch.object(
+                    self.vis,
+                    "_handle_post",
+                    side_effect=lambda url, data=None, **kw: json.loads(data).get(
+                        "win"
+                    ),
+                ),
+            ):
+                tvis.embeddings(
+                    features=np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]),
+                    labels=np.array([0, 1, 0, 1]),
+                    win="emb",
+                )
+
+            self.assertIsNone(self.vis._on_send)
+            self.assertIsNone(tvis._captured_calls)
+            self.assertEqual(len(hook_calls), 1)
+
+            updates = self._plot_update_events(run)
+            self.assertEqual(len(updates), 1)
+            self.assertEqual(len(updates[0]["data"]["calls"]), 2)
+        finally:
+            run.finish()
+
 
 if __name__ == "__main__":
     unittest.main()

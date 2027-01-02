@@ -106,11 +106,11 @@ _hook_lock_registry_lock = threading.Lock()
 _hook_locks: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 
 
-def _hook_lock_for(vis) -> threading.Lock:
+def _hook_lock_for(vis) -> threading.RLock:
     with _hook_lock_registry_lock:
         lock = _hook_locks.get(vis)
         if lock is None:
-            lock = threading.Lock()
+            lock = threading.RLock()
             _hook_locks[vis] = lock
         return lock
 
@@ -229,14 +229,34 @@ class TrackedVisdom:
                 hook_lock.acquire()
             try:
                 if record_data:
-                    object.__setattr__(self, "_captured_calls", [])
+                    captured_calls = []
+                    prev_captured = self._captured_calls
+                    object.__setattr__(self, "_captured_calls", captured_calls)
                     prev_hook = self._vis._on_send
                     owner = threading.current_thread()
 
                     def capture(msg, endpoint):
+                        nonlocal prev_hook
                         # Untracked plots on the same client bypass the hook lock.
-                        if threading.current_thread() is owner:
-                            self._capture_send(msg, endpoint)
+                        if threading.current_thread() is not owner:
+                            if prev_hook is not None:
+                                prev_hook(msg, endpoint)
+                            return
+                        if endpoint in {"events", "update"}:
+                            captured_calls.append({"endpoint": endpoint, "msg": msg})
+                        hook = prev_hook
+                        if hook is not None:
+                            # Expose the user hook while it runs so nested calls
+                            # do not record into this outer call or re-enter capture.
+                            self._vis._on_send = hook
+                            try:
+                                hook(msg, endpoint)
+                            finally:
+                                # Keep whatever hook the user left installed, then
+                                # reinstall capture so later sends in this call are
+                                # still recorded.
+                                prev_hook = self._vis._on_send
+                                self._vis._on_send = capture
 
                     self._vis._on_send = capture
                 try:
@@ -252,7 +272,7 @@ class TrackedVisdom:
                         )
                         raise
                 finally:
-                    if record_data:
+                    if record_data and self._vis._on_send is capture:
                         self._vis._on_send = prev_hook
 
                 win = (
@@ -266,10 +286,13 @@ class TrackedVisdom:
                         win=win,
                         method=method_name,
                         update=kwargs.get("update"),
-                        calls=self._captured_calls if record_data else None,
+                        calls=captured_calls if record_data else None,
                     )
                 return result
             finally:
+                if record_data:
+                    object.__setattr__(self, "_captured_calls", prev_captured)
+                    capture = None
                 if hook_lock is not None:
                     hook_lock.release()
                 if began:
