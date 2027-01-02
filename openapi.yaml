@@ -2768,8 +2768,9 @@ components:
         jpgquality:
           type: integer
           description: >
-            JPEG quality (0-100). If set, images are sent as JPEG
-            instead of PNG.
+            JPEG quality (0-100). If set, images are encoded as JPEG
+            instead of PNG where supported. RGBA inputs to image() and
+            image_heatmap() are always encoded as PNG to preserve transparency.
         max_points:
           type: integer
           minimum: 1
