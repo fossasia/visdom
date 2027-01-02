@@ -23,10 +23,12 @@ import asyncio
 import logging
 import os
 import signal
+import stat
 from unittest import mock
 from urllib.error import HTTPError, URLError
 
 import pytest
+import requests
 
 import visdom
 from visdom.server import build, run_server
@@ -415,32 +417,86 @@ def test_exit_cleanly_raises_system_exit_so_atexit_runs():
 class FakeOpener:
     """Stands in for the urllib opener, recording what would have been fetched."""
 
-    def __init__(self, failures=None):
+    def __init__(self, failures=None, bodies=None):
         self.requested = []
+        self.open_calls = []
         self.failures = failures or {}
+        self.bodies = bodies or {}
 
-    def open(self, req):
+    def open(self, req, timeout=None):
         url = req.get_full_url()
         self.requested.append(url)
+        self.open_calls.append((url, timeout))
         if url in self.failures:
             raise self.failures[url]
-        return _FakeResponse(b"asset-bytes")
+        body = self.bodies.get(url, b"asset-bytes")
+        return body if isinstance(body, _FakeResponse) else _FakeResponse(body)
 
 
 class _FakeResponse:
-    def __init__(self, body):
+    def __init__(
+        self,
+        body,
+        on_chunk=None,
+        headers=None,
+        status_code=200,
+    ):
         self._body = body
+        self._offset = 0
+        self._on_chunk = on_chunk
+        self.headers = headers or {}
+        self.status_code = status_code
+        self.read_calls = 0
 
-    def read(self):
-        return self._body
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc_info):
+        return False
+
+    def getcode(self):
+        return self.status_code
+
+    def read(self, chunk_size=None):
+        self.read_calls += 1
+        if chunk_size is None:
+            chunk_size = len(self._body)
+        return self._read_chunk(chunk_size)
+
+    def _read_chunk(self, chunk_size):
+        if self._on_chunk is not None:
+            self._on_chunk()
+        chunk = self._body[self._offset : self._offset + chunk_size]
+        self._offset += len(chunk)
+        return chunk
 
 
 class _MathjaxResponse:
     """What ``requests.get`` returns for the MathJax bundle."""
 
-    def __init__(self, log, url):
-        log.append(url)
-        self.content = b"mathjax"
+    def __init__(
+        self,
+        content=b"mathjax",
+        status_code=200,
+        headers=None,
+    ):
+        self.content = content
+        self.status_code = status_code
+        self.headers = headers or {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc_info):
+        return False
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            response = requests.Response()
+            response.status_code = self.status_code
+            raise requests.exceptions.HTTPError(
+                "HTTP {}".format(self.status_code), response=response
+            )
 
 
 @pytest.fixture
@@ -448,6 +504,7 @@ def offline_downloads(monkeypatch):
     """Replace both fetch paths -- urllib for assets, requests for MathJax."""
     monkeypatch.setattr(visdom, "__version__", "9.9.9")
     mathjax = []
+    mathjax_responses = {}
     handlers = []
 
     def install(opener):
@@ -457,10 +514,19 @@ def offline_downloads(monkeypatch):
 
         monkeypatch.setattr(build.request, "build_opener", fake_build_opener)
         monkeypatch.setattr(build.request, "install_opener", lambda _opener: None)
-        monkeypatch.setattr("requests.get", lambda url: _MathjaxResponse(mathjax, url))
+
+        def fake_requests_get(url, **kwargs):
+            mathjax.append((url, kwargs))
+            response = mathjax_responses.get(url, _MathjaxResponse())
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        monkeypatch.setattr("requests.get", fake_requests_get)
         return handlers
 
     install.mathjax = mathjax
+    install.mathjax_responses = mathjax_responses
     return install
 
 
@@ -510,6 +576,30 @@ def test_the_mathjax_bundle_is_fetched_into_its_versioned_path(
     assert offline_downloads.mathjax
 
 
+def test_an_empty_cached_mathjax_bundle_is_refetched(offline_downloads, tmp_path):
+    bundle = tmp_path / "static" / "js" / "mathjax" / "3.2.2" / "es5" / "tex-mml-svg.js"
+    bundle.parent.mkdir(parents=True)
+    bundle.write_bytes(b"")
+
+    _run_download(offline_downloads, tmp_path)
+
+    assert bundle.read_bytes() == b"mathjax"
+    assert len(offline_downloads.mathjax) == 1
+
+
+def test_an_empty_cached_urllib_asset_is_refetched_with_matching_build_stamp(
+    offline_downloads, tmp_path
+):
+    _run_download(offline_downloads, tmp_path)
+    target = tmp_path / "static" / "js" / "plotly-plotly.min.js"
+    target.write_bytes(b"")
+
+    opener, _ = _run_download(offline_downloads, tmp_path)
+
+    assert opener.requested == ["https://cdn.plot.ly/plotly-3.7.0.min.js"]
+    assert target.read_bytes() == b"asset-bytes"
+
+
 def test_the_build_stamp_records_the_installed_version(offline_downloads, tmp_path):
     """The stamp is the version plus a fingerprint of the asset list.
 
@@ -527,8 +617,111 @@ def test_the_build_stamp_records_the_installed_version(offline_downloads, tmp_pa
 def test_a_second_run_downloads_nothing(offline_downloads, tmp_path):
     """The stamp plus the files on disk is what keeps `visdom` startup offline."""
     _run_download(offline_downloads, tmp_path)
+    mathjax_call_count = len(offline_downloads.mathjax)
     opener, _ = _run_download(offline_downloads, tmp_path)
     assert opener.requested == []
+    assert opener.open_calls == []
+    assert len(offline_downloads.mathjax) == mathjax_call_count
+
+
+def test_every_network_download_uses_the_configured_timeout(
+    offline_downloads, tmp_path
+):
+    opener, _ = _run_download(offline_downloads, tmp_path)
+
+    assert opener.open_calls
+    assert all(
+        timeout == build._DOWNLOAD_TIMEOUT_SECONDS for _, timeout in opener.open_calls
+    )
+    assert offline_downloads.mathjax
+    assert all(
+        kwargs["timeout"] == build._DOWNLOAD_TIMEOUT_SECONDS
+        for _, kwargs in offline_downloads.mathjax
+    )
+
+
+def test_valid_downloads_replace_assets_atomically(
+    offline_downloads, monkeypatch, tmp_path
+):
+    original_replace = os.replace
+    replacements = []
+
+    def checked_replace(source, target):
+        assert os.path.samefile(os.path.dirname(source), os.path.dirname(target))
+        assert os.path.isfile(source)
+        replacements.append((source, target))
+        original_replace(source, target)
+
+    monkeypatch.setattr(build.os, "replace", checked_replace)
+    opener, _ = _run_download(offline_downloads, tmp_path)
+
+    assert len(replacements) == len(opener.requested) + len(offline_downloads.mathjax)
+    assert all(os.path.isfile(target) for _, target in replacements)
+    assert not list(tmp_path.rglob("*.tmp"))
+    assert (
+        tmp_path / "static" / "js" / "plotly-plotly.min.js"
+    ).read_bytes() == b"asset-bytes"
+    assert (
+        tmp_path / "static" / "js" / "mathjax" / "3.2.2" / "es5" / "tex-mml-svg.js"
+    ).read_bytes() == b"mathjax"
+
+
+def test_failed_atomic_replace_cleans_temp_file_and_preserves_asset(
+    offline_downloads, monkeypatch, tmp_path, caplog
+):
+    target = tmp_path / "static" / "js" / "plotly-plotly.min.js"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"existing-valid-asset")
+    (tmp_path / "static" / "version.built").write_text("stale")
+    opener = FakeOpener()
+    offline_downloads(opener)
+    original_replace = os.replace
+
+    def fail_replace(source, destination):
+        if (
+            os.path.samefile(destination, target)
+            if os.path.exists(destination)
+            else False
+        ):
+            raise OSError("disk error")
+        original_replace(source, destination)
+
+    monkeypatch.setattr(build.os, "replace", fail_replace)
+    with caplog.at_level(logging.WARNING):
+        build.download_scripts(install_dir=str(tmp_path))
+
+    assert "Could not safely install downloaded asset" in caplog.text
+    assert target.read_bytes() == b"existing-valid-asset"
+    assert (tmp_path / "static" / "version.built").read_text() == "stale"
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits are not portable")
+def test_replacing_an_asset_preserves_its_existing_mode(offline_downloads, tmp_path):
+    target = tmp_path / "static" / "js" / "plotly-plotly.min.js"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"existing-valid-asset")
+    target.chmod(0o640)
+    (tmp_path / "static" / "version.built").write_text("stale")
+
+    _run_download(offline_downloads, tmp_path)
+
+    assert stat.S_IMODE(target.stat().st_mode) == 0o640
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits are not portable")
+def test_new_assets_use_the_process_umask(offline_downloads, tmp_path):
+    previous_umask = os.umask(0o022)
+    try:
+        _run_download(offline_downloads, tmp_path)
+        observed_umask = os.umask(0)
+        os.umask(observed_umask)
+    finally:
+        os.umask(previous_umask)
+
+    target = tmp_path / "static" / "js" / "plotly-plotly.min.js"
+    assert observed_umask == 0o022
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
 
 
 def test_a_stale_stamp_forces_a_refetch(offline_downloads, tmp_path):
@@ -548,15 +741,169 @@ def test_a_stale_stamp_forces_a_refetch(offline_downloads, tmp_path):
         URLError("offline"),
     ],
 )
-def test_a_failed_download_is_logged_and_the_rest_continue(
-    offline_downloads, tmp_path, error
+def test_a_failed_download_warns_and_preserves_existing_asset(
+    offline_downloads, tmp_path, caplog, error
 ):
-    """A CDN outage must not abort the install half way through."""
+    """A failed fetch logs a warning and retains an existing valid asset."""
     url = "https://d3js.org/d3-selection-multi.v1.js"
-    opener, _ = _run_download(offline_downloads, tmp_path, failures={url: error})
-    assert len(opener.requested) > 1
-    assert not (tmp_path / "static" / "js" / "d3-selection-multi.v1.js").exists()
-    assert (tmp_path / "static" / "js" / "d3.v3.min.js").exists()
+    target = tmp_path / "static" / "js" / "d3-selection-multi.v1.js"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"existing-valid-asset")
+    (tmp_path / "static" / "version.built").write_text("stale")
+    opener = FakeOpener(failures={url: error})
+    offline_downloads(opener)
+
+    with caplog.at_level(logging.WARNING):
+        build.download_scripts(install_dir=str(tmp_path))
+
+    if isinstance(error, HTTPError):
+        assert "HTTP 404" in caplog.text
+    else:
+        assert "Unable to download" in caplog.text
+    assert url in opener.requested
+    assert target.read_bytes() == b"existing-valid-asset"
+    assert (tmp_path / "static" / "version.built").read_text() == "stale"
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_a_failed_download_for_an_empty_cached_asset_raises(
+    offline_downloads, tmp_path
+):
+    url = "https://d3js.org/d3-selection-multi.v1.js"
+    target = tmp_path / "static" / "js" / "d3-selection-multi.v1.js"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"")
+    (tmp_path / "static" / "version.built").write_text("stale")
+    opener = FakeOpener(failures={url: URLError("offline")})
+    offline_downloads(opener)
+
+    with pytest.raises(RuntimeError, match="Unable to download"):
+        build.download_scripts(install_dir=str(tmp_path))
+
+    assert target.read_bytes() == b""
+    assert (tmp_path / "static" / "version.built").read_text() == "stale"
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_a_urllib_timeout_has_an_actionable_error(offline_downloads, tmp_path):
+    url = "https://d3js.org/d3-selection-multi.v1.js"
+    error = URLError(TimeoutError("timed out"))
+    opener = FakeOpener(failures={url: error})
+    offline_downloads(opener)
+
+    with pytest.raises(
+        RuntimeError,
+        match="timed out after {} seconds".format(build._DOWNLOAD_TIMEOUT_SECONDS),
+    ):
+        build.download_scripts(install_dir=str(tmp_path))
+
+    target = tmp_path / "static" / "js" / "d3-selection-multi.v1.js"
+    assert not target.exists()
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_a_non_2xx_mathjax_response_raises_without_writing_an_asset(
+    offline_downloads, tmp_path
+):
+    url = "https://cdnjs.cloudflare.com/ajax/libs/mathjax/3.2.2/" "es5/tex-mml-svg.js"
+    offline_downloads.mathjax_responses[url] = _MathjaxResponse(
+        content=b"error body", status_code=503
+    )
+
+    with pytest.raises(RuntimeError, match="HTTP 503"):
+        _run_download(offline_downloads, tmp_path)
+
+    target = tmp_path / "static" / "js" / "mathjax" / "3.2.2" / "es5" / "tex-mml-svg.js"
+    assert not target.exists()
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_urllib_partial_content_is_rejected_without_replacing_asset(
+    offline_downloads, tmp_path, caplog
+):
+    url = "https://cdn.plot.ly/plotly-3.7.0.min.js"
+    target = tmp_path / "static" / "js" / "plotly-plotly.min.js"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"existing-valid-asset")
+    (tmp_path / "static" / "version.built").write_text("stale")
+    response = _FakeResponse(
+        b"partialJS",
+        headers={"Content-Range": "bytes 0-8/100", "Content-Length": "9"},
+        status_code=206,
+    )
+    offline_downloads(FakeOpener(bodies={url: response}))
+
+    with caplog.at_level(logging.WARNING):
+        build.download_scripts(install_dir=str(tmp_path))
+
+    assert "expected HTTP 200" in caplog.text
+    assert target.read_bytes() == b"existing-valid-asset"
+    assert (tmp_path / "static" / "version.built").read_text() == "stale"
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_mathjax_partial_content_is_rejected_without_replacing_asset(
+    offline_downloads, tmp_path
+):
+    url = "https://cdnjs.cloudflare.com/ajax/libs/mathjax/3.2.2/" "es5/tex-mml-svg.js"
+    target = tmp_path / "static" / "js" / "mathjax" / "3.2.2" / "es5" / "tex-mml-svg.js"
+    target.parent.mkdir(parents=True)
+    (tmp_path / "static" / "version.built").write_text("stale")
+    offline_downloads.mathjax_responses[url] = _MathjaxResponse(
+        content=b"partialJS",
+        status_code=206,
+        headers={"Content-Range": "bytes 0-8/100", "Content-Length": "9"},
+    )
+
+    with pytest.raises(RuntimeError, match="expected HTTP 200"):
+        _run_download(offline_downloads, tmp_path)
+
+    assert not target.exists()
+    assert (tmp_path / "static" / "version.built").read_text() == "stale"
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_a_mathjax_timeout_has_an_actionable_error(offline_downloads, tmp_path):
+    url = "https://cdnjs.cloudflare.com/ajax/libs/mathjax/3.2.2/" "es5/tex-mml-svg.js"
+    offline_downloads.mathjax_responses[url] = requests.exceptions.Timeout("timed out")
+
+    with pytest.raises(
+        RuntimeError,
+        match="timed out after {} seconds".format(build._DOWNLOAD_TIMEOUT_SECONDS),
+    ):
+        _run_download(offline_downloads, tmp_path)
+
+
+def test_an_empty_response_does_not_replace_an_existing_asset(
+    offline_downloads, tmp_path, caplog
+):
+    url = "https://cdn.plot.ly/plotly-3.7.0.min.js"
+    target = tmp_path / "static" / "js" / "plotly-plotly.min.js"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"existing-valid-asset")
+    (tmp_path / "static" / "version.built").write_text("stale")
+    opener = FakeOpener(bodies={url: b""})
+    offline_downloads(opener)
+
+    with caplog.at_level(logging.WARNING):
+        build.download_scripts(install_dir=str(tmp_path))
+
+    assert "empty response" in caplog.text
+    assert target.read_bytes() == b"existing-valid-asset"
+    assert (tmp_path / "static" / "version.built").read_text() == "stale"
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_an_empty_mathjax_response_does_not_leave_an_asset(offline_downloads, tmp_path):
+    url = "https://cdnjs.cloudflare.com/ajax/libs/mathjax/3.2.2/" "es5/tex-mml-svg.js"
+    offline_downloads.mathjax_responses[url] = _MathjaxResponse(content=b"")
+
+    with pytest.raises(RuntimeError, match="empty response"):
+        _run_download(offline_downloads, tmp_path)
+
+    target = tmp_path / "static" / "js" / "mathjax" / "3.2.2" / "es5" / "tex-mml-svg.js"
+    assert not target.exists()
+    assert not list(tmp_path.rglob("*.tmp"))
 
 
 def test_proxies_are_passed_to_the_opener(offline_downloads, tmp_path):
