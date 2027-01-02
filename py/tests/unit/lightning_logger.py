@@ -113,6 +113,49 @@ class TestToFloat(unittest.TestCase):
     def test_multi_element_sequence_is_none(self):
         self.assertIsNone(VisdomLightningLogger._to_float([1, 2]))
 
+    def test_overflow_int_is_none(self):
+        self.assertIsNone(VisdomLightningLogger._to_float(10**400))
+
+    def test_scalar_runtime_error_propagates(self):
+        class _FailingScalar:
+            def numel(self):
+                return 1
+
+            def __float__(self):
+                raise RuntimeError("cuda device error")
+
+        with self.assertRaises(RuntimeError):
+            VisdomLightningLogger._to_float(_FailingScalar())
+
+    @unittest.skipUnless(find_spec("torch"), "torch is not installed")
+    def test_non_scalar_torch_tensors_are_none(self):
+        import torch
+
+        self.assertIsNone(VisdomLightningLogger._to_float(torch.tensor([1.0, 2.0])))
+        self.assertIsNone(VisdomLightningLogger._to_float(torch.tensor([])))
+
+    def test_complex_scalar_like_is_none(self):
+        class _ComplexScalar:
+            def numel(self):
+                return 1
+
+            def is_complex(self):
+                return True
+
+            def __float__(self):
+                raise RuntimeError(
+                    "value cannot be converted to type double without overflow"
+                )
+
+        self.assertIsNone(VisdomLightningLogger._to_float(_ComplexScalar()))
+
+    @unittest.skipUnless(find_spec("torch"), "torch is not installed")
+    def test_complex_torch_tensors_are_none(self):
+        import torch
+
+        self.assertIsNone(VisdomLightningLogger._to_float(torch.tensor(1.0 + 2.0j)))
+        self.assertIsNone(VisdomLightningLogger._to_float(torch.tensor([1.0 + 2.0j])))
+
 
 class TestLogMetrics(unittest.TestCase):
     def setUp(self):
@@ -186,6 +229,54 @@ class TestLogMetrics(unittest.TestCase):
             self.logger.log_metrics({"bad": None, "good": 1.0})
         self.assertIn("good", self.logger._wins)
         self.assertNotIn("bad", self.logger._wins)
+
+    @unittest.skipUnless(find_spec("torch"), "torch is not installed")
+    def test_non_scalar_torch_tensors_warn_and_do_not_block_scalars(self):
+        import torch
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            self.logger.log_metrics(
+                {
+                    "vec": torch.tensor([1.0, 2.0]),
+                    "empty": torch.tensor([]),
+                    "loss": torch.tensor(0.5),
+                },
+                step=0,
+            )
+
+        messages = [str(w.message) for w in caught]
+        self.assertTrue(any("vec" in m for m in messages))
+        self.assertTrue(any("empty" in m for m in messages))
+        self.viz.line.assert_called_once()
+        self.assertEqual(self.viz.line.call_args.kwargs["Y"], [0.5])
+        self.assertIn("loss", self.logger._wins)
+        self.assertNotIn("vec", self.logger._wins)
+        self.assertNotIn("empty", self.logger._wins)
+
+    @unittest.skipUnless(find_spec("torch"), "torch is not installed")
+    def test_complex_torch_tensors_warn_and_do_not_block_scalars(self):
+        import torch
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            self.logger.log_metrics(
+                {
+                    "complex_0d": torch.tensor(1.0 + 2.0j),
+                    "complex_1d": torch.tensor([1.0 + 2.0j]),
+                    "loss": torch.tensor(0.5),
+                },
+                step=0,
+            )
+
+        messages = [str(w.message) for w in caught]
+        self.assertTrue(any("complex_0d" in m for m in messages))
+        self.assertTrue(any("complex_1d" in m for m in messages))
+        self.viz.line.assert_called_once()
+        self.assertEqual(self.viz.line.call_args.kwargs["Y"], [0.5])
+        self.assertIn("loss", self.logger._wins)
+        self.assertNotIn("complex_0d", self.logger._wins)
+        self.assertNotIn("complex_1d", self.logger._wins)
 
     def test_plot_failure_warns_instead_of_raising(self):
         self.viz.line.side_effect = RuntimeError("boom")
