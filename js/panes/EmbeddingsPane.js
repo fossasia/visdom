@@ -309,11 +309,14 @@ class EmbeddingsPane extends React.Component {
 }
 
 class Scene extends React.Component {
-  state = { detailsLoading: false, hovered: null };
-
   constructor(props) {
     super(props);
 
+    this.state = {
+      detailsLoading: false,
+      hovered: null,
+      displayedSelected: props.content.selected || null,
+    };
     this.scheduleRender = this.scheduleRender.bind(this);
     this.renderFrame = this.renderFrame.bind(this);
   }
@@ -329,6 +332,7 @@ class Scene extends React.Component {
       nextProps.interactive !== this.props.interactive ||
       nextState.hovered !== this.state.hovered ||
       nextState.detailsLoading !== this.state.detailsLoading ||
+      nextState.displayedSelected !== this.state.displayedSelected ||
       nextState.selectMode !== this.state.selectMode ||
       nextState.selectionError !== this.state.selectionError
     );
@@ -337,17 +341,21 @@ class Scene extends React.Component {
   componentDidUpdate(prevProps) {
     const selected = this.props.content.selected;
     const hovered = this.state.hovered;
+    const dataChanged = this.props.content.data !== prevProps.content.data;
+    const selectedChanged = selected !== prevProps.content.selected;
     const matchesHovered =
       !selected ||
       selected.entityId == null ||
       !hovered ||
       selected.entityId === hovered.name;
-    if (
-      selected !== prevProps.content.selected &&
-      this.state.detailsLoading !== false &&
-      matchesHovered
-    ) {
-      this.setState({ detailsLoading: false });
+    if (selectedChanged && matchesHovered) {
+      const nextState = { displayedSelected: selected || null };
+      if (this.state.detailsLoading !== false) {
+        nextState.detailsLoading = false;
+      }
+      this.setState(nextState);
+    } else if (dataChanged) {
+      this.setState({ displayedSelected: null });
     }
 
     if (this.props.interactive !== prevProps.interactive) {
@@ -362,7 +370,7 @@ class Scene extends React.Component {
       }
     }
 
-    if (this.props.content.data !== prevProps.content.data) {
+    if (dataChanged) {
       this.hideTooltip();
       this.setUpScene();
     }
@@ -867,19 +875,19 @@ class Scene extends React.Component {
             <br />
             <strong>Label: {this.state.hovered.label}</strong>
             <br />
-            {this.props.content.selected && (
+            {this.state.displayedSelected && (
               <div
                 style={{
                   opacity:
                     this.state.detailsLoading ||
-                    (this.props.content.selected.entityId != null &&
-                      this.props.content.selected.entityId !==
+                    (this.state.displayedSelected.entityId != null &&
+                      this.state.displayedSelected.entityId !==
                         this.state.hovered.name)
                       ? 0.2
                       : 1,
                 }}
                 dangerouslySetInnerHTML={{
-                  __html: this.props.content.selected.html,
+                  __html: this.state.displayedSelected.html,
                 }}
               />
             )}

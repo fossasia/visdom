@@ -305,6 +305,13 @@ test('embedding pane updates hover preview, loading opacity, tooltip visibility,
       selectedEvents.push(data);
     }
   };
+  const receivedMarkers = new Set();
+  const recordIncoming = (payload) => {
+    const raw = JSON.stringify(payload || '');
+    for (const marker of ['preview-0-late', 'preview-0-rev-late']) {
+      if (raw.includes(marker)) receivedMarkers.add(marker);
+    }
+  };
   page.on('websocket', (ws) => {
     ws.on('framesent', (frame) => {
       try {
@@ -313,6 +320,18 @@ test('embedding pane updates hover preview, loading opacity, tooltip visibility,
         // ignore non-JSON frames
       }
     });
+    ws.on('framereceived', (frame) => {
+      recordIncoming(frame.payload);
+    });
+  });
+  page.on('response', async (res) => {
+    if (res.url().includes('/socket_wrap')) {
+      try {
+        recordIncoming(await res.text());
+      } catch (_err) {
+        // ignore aborted/empty polling responses
+      }
+    }
   });
   page.on('request', (req) => {
     if (req.method() !== 'POST' || !req.url().includes('/socket_wrap')) {
@@ -415,7 +434,8 @@ test('embedding pane updates hover preview, loading opacity, tooltip visibility,
     await expect.poll(() => selectedEvents.length).toBe(2);
     expect(selectedEvents[1].entityId).toBe('Entity 1');
 
-    // A late reply for Entity 0 must stay dimmed at 0.2 under Entity 1.
+    // A late reply for Entity 0 must be ignored so the previous preview stays
+    // dimmed at 0.2.
     const late0 = await request.post('/update', {
       data: {
         win: 'embedding-preview',
@@ -430,11 +450,13 @@ test('embedding pane updates hover preview, loading opacity, tooltip visibility,
       },
     });
     expect(late0.ok()).toBe(true);
-    await expect(page.locator('#preview-0-late')).toBeVisible();
+    await expect.poll(() => receivedMarkers.has('preview-0-late')).toBe(true);
+    await expect(page.locator('#preview-0')).toBeVisible();
+    await expect(page.locator('#preview-0-late')).toHaveCount(0);
     await expect
       .poll(() =>
         page.evaluate(() => {
-          const el = document.querySelector('#preview-0-late');
+          const el = document.querySelector('#preview-0');
           return el && el.parentElement
             ? getComputedStyle(el.parentElement).opacity
             : null;
@@ -467,6 +489,67 @@ test('embedding pane updates hover preview, loading opacity, tooltip visibility,
         })
       )
       .toBe('1');
+
+    // Reverse order: hovering 0 then 1, reply 1 arrives first, then late
+    // reply 0. The matching preview for Entity 1 must stay at full opacity.
+    await page.mouse.move(pt0[0], pt0[1]);
+    await expect(page.getByText('Entity 0', { exact: true })).toBeVisible();
+    await page.mouse.move(pt1[0], pt1[1]);
+    await expect(page.getByText('Entity 1', { exact: true })).toBeVisible();
+
+    const rev1 = await request.post('/update', {
+      data: {
+        win: 'embedding-preview',
+        eid: env,
+        data: {
+          update_type: 'EntitySelected',
+          selected: {
+            html: '<span id="preview-1-rev">Preview One Rev</span>',
+            entityId: 'Entity 1',
+          },
+        },
+      },
+    });
+    expect(rev1.ok()).toBe(true);
+    await expect(page.locator('#preview-1-rev')).toBeVisible();
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const el = document.querySelector('#preview-1-rev');
+          return el && el.parentElement
+            ? getComputedStyle(el.parentElement).opacity
+            : null;
+        })
+      )
+      .toBe('1');
+
+    const revLate0 = await request.post('/update', {
+      data: {
+        win: 'embedding-preview',
+        eid: env,
+        data: {
+          update_type: 'EntitySelected',
+          selected: {
+            html: '<span id="preview-0-rev-late">Late Zero Rev</span>',
+            entityId: 'Entity 0',
+          },
+        },
+      },
+    });
+    expect(revLate0.ok()).toBe(true);
+    await expect
+      .poll(() => receivedMarkers.has('preview-0-rev-late'))
+      .toBe(true);
+    await expect(page.locator('#preview-1-rev')).toBeVisible();
+    await expect(page.locator('#preview-0-rev-late')).toHaveCount(0);
+    expect(
+      await page.evaluate(() => {
+        const el = document.querySelector('#preview-1-rev');
+        return el && el.parentElement
+          ? getComputedStyle(el.parentElement).opacity
+          : null;
+      })
+    ).toBe('1');
 
     // Moving onto empty space inside the canvas hides the tooltip.
     await page.mouse.move(box.x + 15, box.y + box.height - 15);
@@ -535,6 +618,13 @@ test('tooltip does not cancel hover on a top-right corner point', async ({
       selectedEvents.push(data);
     }
   };
+  const receivedMarkers = new Set();
+  const recordIncoming = (payload) => {
+    const raw = JSON.stringify(payload || '');
+    for (const marker of ['preview-0-late', 'preview-0-rev-late']) {
+      if (raw.includes(marker)) receivedMarkers.add(marker);
+    }
+  };
   page.on('websocket', (ws) => {
     ws.on('framesent', (frame) => {
       try {
@@ -543,6 +633,18 @@ test('tooltip does not cancel hover on a top-right corner point', async ({
         // ignore non-JSON frames
       }
     });
+    ws.on('framereceived', (frame) => {
+      recordIncoming(frame.payload);
+    });
+  });
+  page.on('response', async (res) => {
+    if (res.url().includes('/socket_wrap')) {
+      try {
+        recordIncoming(await res.text());
+      } catch (_err) {
+        // ignore aborted/empty polling responses
+      }
+    }
   });
   page.on('request', (req) => {
     if (req.method() !== 'POST' || !req.url().includes('/socket_wrap')) {
