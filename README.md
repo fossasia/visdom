@@ -226,6 +226,21 @@ Requires `-enable_login`.
 11. `-internal_port` : A second port for the endpoints a gateway calls: `/_activity` and `/_metrics` to read, `/_evict` to close a workspace's sockets, `/_retire` to remove a workspace's environments older than a given number of days (a dry run unless asked otherwise), and `/_drop` to remove a whole workspace. They are not served at all without it, and never on the main port.
 12. `-internal_ssl_certfile` and `-internal_ssl_keyfile` : The certificate and key the internal port is served with. Both are required with `-internal_port`, which never answers plain HTTP. A self-signed certificate is enough when the caller pins it, for example with `openssl req -x509 -newkey rsa:3072 -nodes -days 730 -subj "/CN=visdom-internal" -keyout internal.key -out internal.crt`.
 13. `-max_poll_queue_bytes` and `-max_poll_queue_messages` set per-session limits on pending HTTP polling messages. Both default to 0 (unlimited). Exceeding either limit closes that session and clears its queue. Allow enough room for the initial dashboard load, including its largest pane. WebSockets are unaffected.
+14. `-use_frontend_client_polling` : Have the browser use HTTP polling instead of WebSockets.
+
+Frontend polling reads one message batch at a time to preserve update order.
+While a batch is pending, a heartbeat every 5 seconds keeps the session alive
+without consuming queued messages. The server retains the current numbered batch
+until the browser asks for the next one. If a query exceeds 60 seconds, the
+browser aborts that request and retries the same batch on the same session,
+doubling the deadline on each retry to allow slow transfers to finish.
+A heartbeat has a 10-second deadline. A successful send queues an
+immediate follow-up query if a batch is already being read. Initial setup has a
+30-second deadline, and send requests have a 60-second deadline, also covering
+headers and body. Timed-out sends are never retried automatically: the server
+may already have carried out the command even if its response was lost.
+Heartbeats keep their cadence while earlier heartbeat bodies are transferring,
+with at most two outstanding.
 
 The internal port only answers signed requests, except that `/_metrics` also answers a metrics token. Set the keys in the environment, comma separated so one can be replaced while the old one still works:
 
