@@ -132,8 +132,8 @@ class TestEventsMalformedBody(VisdomHTTPTestCase):
             self.assertIn("layout", resp.reason)
         self.assertEqual(self._app.state["main"]["jsons"], {})
 
-    def test_non_string_eid_is_a_bad_request(self):
-        for eid in (123, ["main"]):
+    def test_invalid_non_string_eid_is_a_bad_request(self):
+        for eid in (True, ["main"], {"eid": "main"}):
             resp = self.post_json(
                 "/events",
                 {"data": [{"type": "text", "content": "hello"}], "eid": eid},
@@ -272,8 +272,8 @@ class TestUpdateMalformedBody(VisdomHTTPTestCase):
         self.assertEqual(pane["content"]["data"], [[1, 2]])
         self.assertEqual(pane["old_content"], [])
 
-    def test_non_string_eid_is_a_bad_request(self):
-        for eid in (123, ["main"]):
+    def test_invalid_non_string_eid_is_a_bad_request(self):
+        for eid in (True, ["main"], {"eid": "main"}):
             resp = self.post_json("/update", {"win": "w", "layout": {}, "eid": eid})
 
             self.assertEqual(resp.code, 400, eid)

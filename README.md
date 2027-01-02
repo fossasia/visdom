@@ -446,6 +446,7 @@ vis._send({'data': [trace], 'layout': layout, 'win': 'mywin'})
 - [`vis.win_exists`](#viswin_exists) : check if a window already exists by id
 - [`vis.get_env_list`](#visget_env_list) : get a list of all of the environments on your server
 - [`vis.get_window_data`](#visget_window_data): get current data for a window
+- [`vis.set_window_data`](#visset_window_data): replace window or environment data
 - [`vis.get_window_history`](#visget_window_history) reads archived scalar points in pages
 - [`vis.set_tags`](#visset_tags): replace or append environment tags
 - [`vis.get_tags`](#visget_tags): read environment tags
@@ -1756,11 +1757,11 @@ documentation of the functions.
 
 #### vis.close
 
-This function closes a specific window. It takes input window id `win` and environment id `eid`. Use `win` as `None` to close all windows in an environment.
+This function closes a specific window. It takes input window id `win` (string — `""` allowed, whitespace-only rejected — safe finite number, or `None`) and environment id `eid` (string or safe finite number). Use `win` as `None` to close all windows in an environment; invalid request payloads or invalid `win`/`eid` types return HTTP 400.
 
 #### vis.delete_env
 
-This function deletes a specified env entirely. It takes env id `eid` as input.
+This function deletes a specified env entirely. It takes env id `eid` (string or safe finite number) as input; invalid payload or `eid` types return HTTP 400.
 
 > **Note**: `delete_env` deletes all data for an environment and is IRREVERSIBLE. Do not use unless you absolutely want to remove an environment.
 
@@ -1777,7 +1778,7 @@ Arguments:
 
 #### vis.win_exists
 
-This function returns a bool indicating whether or not a window `win` exists on the server already. Returns None if something went wrong.
+This function returns a bool indicating whether or not a window `win` (string — `""` allowed and matched verbatim, whitespace-only strings return HTTP 400 — or finite number; float values are bounded to `|x| <= 2**53`. Raw HTTP `POST /win_exists` with `win: null` returns `false`, while the Python client requires `win is not None`) exists on the server already. Invalid request bodies or window/environment IDs return HTTP 400. Returns None if something went wrong.
 
 Optional arguments:
 - `env`: Environment to search for the window in. Default is `None`.
@@ -1788,11 +1789,19 @@ This function returns a list of all of the environments on the server at the tim
 
 
 #### vis.get_window_data
-This function returns the window data for the given window. Returns data for all windows in an env if win is None.
+This function returns the window data for the given window. Returns data for all windows in an env if `win` is `None`. Invalid request payloads, missing or invalid `win`/`eid` types, or unknown windows return HTTP 400; unknown `eid` returns HTTP 404 when `win` is not `None`.
 
 Arguments:
-- `env`: Environment to search for the window in.
-- `win`: Window to return data for. Set to `None` to retrieve all the windows in an environment.
+- `env`: Environment ID (string or safe finite number).
+- `win`: Window ID (string — `""` allowed, whitespace-only rejected — or safe finite number) to return data for. Set to `None` to retrieve all the windows in an environment.
+
+#### vis.set_window_data
+This function replaces the window data for a specified window, or replaces all window data in the environment when `win` is `None`. Invalid request payloads (malformed JSON, deeply nested JSON, missing `win`, invalid JSON in `data`, non-object pane `data`, or non-mapping-of-objects `data` when `win` is `None`) and invalid `win`/`eid` types return HTTP 400. Non-finite values (`NaN`, `Infinity`, `-Infinity`, or overflowing floats) inside the encoded `data` string remain accepted and are serialized as `null` when persisted or returned.
+
+Arguments:
+- `data`: JSON-encoded payload as returned by `get_window_data` (must decode to a JSON object for a window, or a JSON object mapping window IDs to pane objects when `win` is `None`).
+- `win`: Window ID (string — `""` allowed, whitespace-only rejected — safe finite number, or `None` to replace the entire environment).
+- `env`: Environment ID (string or safe finite number).
 
 #### vis.get_window_history
 

@@ -917,8 +917,21 @@ def escape_eid(eid):
 def extract_eid(args):
     """Extract eid from args. If eid does not exist in args,
     it returns 'main'."""
-    eid = "main" if args.get("eid") is None else args.get("eid")
-    return escape_eid(eid)
+    eid = args.get("eid") if isinstance(args, Mapping) else None
+    if eid is None:
+        eid = "main"
+    if (
+        isinstance(eid, bool)
+        or not isinstance(eid, (str, int, float))
+        or (
+            isinstance(eid, float)
+            and (eid != eid or abs(eid) == float("inf") or abs(eid) > (1 << 53))
+        )
+    ):
+        raise tornado.web.HTTPError(400, reason="invalid required field: eid")
+    if isinstance(eid, float) and eid.is_integer():
+        eid = int(eid)
+    return escape_eid(str(eid))
 
 
 def is_legend(value):
@@ -2075,8 +2088,13 @@ def publish_window(self, p, eid):
     env = self.state[eid]["jsons"]
 
     if p["id"] in env:
-        p["i"] = env[p["id"]]["i"]
-        p["comment"] = env[p["id"]].get("comment", p.get("comment", ""))
+        existing = env[p["id"]]
+        p["i"] = (
+            existing["i"]
+            if "i" in existing
+            else max((w.get("i", -1) for w in env.values()), default=-1) + 1
+        )
+        p["comment"] = existing.get("comment", p.get("comment", ""))
     else:
         # not len(env): closing any window but the last would hand the next
         # one an index that is still in use. Same rule as the undo path.

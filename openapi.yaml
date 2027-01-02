@@ -155,16 +155,22 @@ paths:
                 win:
                   type:
                     - string
+                    - number
                     - "null"
                   description: >
-                    Window ID to close. If null or omitted, all windows in
-                    the environment are closed.
+                    Window ID to close (string — `""` allowed, whitespace-only
+                    rejected — or safe finite number; strings match verbatim).
+                    If null or omitted, all windows in the environment are
+                    closed.
                 eid:
                   type:
                     - string
+                    - number
                     - "null"
                   description: >
-                    Environment ID. Defaults to `"main"` if omitted.
+                    Environment ID (string or safe finite number; strings are
+                    not parsed as numbers and are normalized via escaping).
+                    Defaults to `"main"` if omitted or null.
       responses:
         "200":
           description: >
@@ -190,14 +196,23 @@ paths:
               required: [win]
               properties:
                 win:
-                  type: string
-                  description: Window ID to check.
+                  type:
+                    - string
+                    - number
+                    - "null"
+                  description: >
+                    Window ID to check (string — `""` allowed and matched
+                    verbatim, whitespace-only strings return `400` — safe
+                    finite number, or `null`; `null` always returns `"false"`).
                 eid:
                   type:
                     - string
+                    - number
                     - "null"
                   description: >
-                    Environment ID. Defaults to `"main"` if omitted.
+                    Environment ID (string or safe finite number; strings are
+                    not parsed as numbers and are normalized via escaping).
+                    Defaults to `"main"` if omitted or null.
       responses:
         "200":
           description: Returns `"true"` or `"false"` as plain text.
@@ -308,10 +323,15 @@ paths:
               type: object
               properties:
                 eid:
-                  type: string
+                  type:
+                    - string
+                    - number
+                    - "null"
                   description: >
-                    Environment ID to delete. Forward/backward slashes are
-                    replaced with underscores.
+                    Environment ID to delete (string or safe finite number;
+                    strings are not parsed as numbers and are normalized via
+                    escaping). Forward/backward slashes are replaced with
+                    underscores.
       responses:
         "200":
           description: >
@@ -340,9 +360,12 @@ paths:
               properties:
                 view: {type: string, enum: [summary]}
                 eid:
+                  type: [string, number, "null"]
                   description: >
-                    Full reads convert non-null IDs to strings. Summary reads
-                    require string IDs. Omit `eid` or pass `null` to list environments.
+                    Full reads accept strings or safe finite numbers (strings are
+                    not parsed as numbers and are normalized via escaping). Summary
+                    reads require string IDs. Omit `eid` or pass `null` to list
+                    environments.
                 win: {type: [string, "null"]}
                 trace_index: {type: [integer, "null"], minimum: 0}
                 offset: {type: integer, minimum: 0}
@@ -385,7 +408,7 @@ paths:
                   - {type: object}
                   - $ref: "#/components/schemas/EnvironmentPage"
         "400":
-          description: Invalid read arguments.
+          description: Invalid read arguments or `eid` parameter.
         "401":
           description: Authentication required.
         "403":
@@ -2165,16 +2188,20 @@ components:
         win:
           type:
             - string
+            - number
             - "null"
           description: >
-            Window ID. If null or omitted, a new unique ID is
+            Window ID (string — `""` allowed, whitespace-only rejected — or
+            safe finite number). If null or omitted, a new unique ID is
             auto-generated.
         eid:
           type:
             - string
+            - number
             - "null"
           description: >
-            Environment ID. Defaults to `"main"` if omitted.
+            Environment ID (string or safe finite number). Defaults to `"main"`
+            if omitted or null.
 
     UpdateWindowRequest:
       type: object
@@ -2182,14 +2209,21 @@ components:
       description: Request body for updating an existing visualization window.
       properties:
         win:
-          type: string
-          description: Window ID to update.
+          type:
+            - string
+            - number
+          description: >
+            Window ID to update (string — `""` allowed, whitespace-only
+            rejected — or safe finite number; strings match verbatim).
         eid:
           type:
             - string
+            - number
             - "null"
           description: >
-            Environment ID. Defaults to `"main"` if omitted.
+            Environment ID (string or safe finite number; strings are not
+            parsed as numbers and are normalized via escaping). Defaults to
+            `"main"` if omitted or null.
         data:
           oneOf:
             - type: array
@@ -2289,21 +2323,29 @@ components:
       then:
         properties:
           win:
-            type: string
+            type:
+              - string
+              - number
       description: Request to retrieve window or environment data.
       properties:
         eid:
           type:
             - string
+            - number
             - "null"
           description: >
-            Environment ID. Defaults to `"main"` if omitted.
+            Environment ID (string or safe finite number; strings are not
+            parsed as numbers and are normalized via escaping). Defaults to
+            `"main"` if omitted or null.
         win:
           type:
             - string
+            - number
             - "null"
           description: >
-            Window ID. If null, returns all windows in the environment.
+            Window ID (string — `""` allowed, whitespace-only rejected — or
+            safe finite number; strings match verbatim). If null, returns all
+            windows in the environment.
         history:
           type: object
           description: Read one page from the window's scalar archive.
@@ -2352,20 +2394,29 @@ components:
         eid:
           type:
             - string
+            - number
             - "null"
           description: >
-            Environment ID. Defaults to `"main"` if omitted.
+            Environment ID (string or safe finite number; strings are not
+            parsed as numbers and are normalized via escaping). Defaults to
+            `"main"` if omitted or null.
         win:
           type:
             - string
+            - number
             - "null"
           description: >
-            Window ID. If null, replaces all windows in the environment.
+            Window ID (string — `""` allowed, whitespace-only rejected — or
+            safe finite number; strings match verbatim). If null, replaces all
+            windows in the environment.
         data:
           type: string
           description: >
             JSON-encoded string of the window object or the complete
-            environment jsons map (when win is null).
+            environment jsons map (when win is null). Non-finite values
+            (`NaN`, `Infinity`, `-Infinity`, and overflowing floats) inside
+            this encoded string remain accepted and are serialized as `null`
+            when persisted or returned.
 
     SocketWrapRequest:
       type: object

@@ -82,8 +82,10 @@ class TestWindowIds(VisdomHTTPTestCase):
         assert self.inspect(win="19", trace_index=0)["points"] == [{"x": 0, "y": 7}]
 
     def test_mixed_ids_page_and_round_trip_without_renaming_live_windows(self):
-        self.add_plot(19)
+        # Seed pre-existing mixed int/string keys directly since /win_data and
+        # /events now migrate/normalize numeric IDs to canonical string keys.
         self.create_text_window(win="19")
+        self._app.state["main"]["jsons"][19] = plot({"x": [0], "y": [7]}, id=19)
         assert self.inspect(win="#19")["type"] == "plot"
         self.create_text_window(win="#19")
         first = self.inspect(limit=1)
