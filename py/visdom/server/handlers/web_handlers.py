@@ -98,12 +98,51 @@ logger = logging.getLogger(__name__)
 
 # TODO move the logic that actually parses environments and layouts to
 # new classes in the data_model folder.
+_NATIVE_CONTENT_TYPES = frozenset(
+    (
+        "image_history",
+        "plot_history",
+        "image",
+        "text",
+        "properties",
+        "hparams",
+        "table",
+        "network",
+        "embeddings",
+    )
+)
+
+
+def _validate_event_payload(req):
+    """Validate a ``POST /events`` payload before passing it to ``window()``."""
+    data = req.get("data")
+    if not isinstance(data, list) or not data:
+        raise tornado.web.HTTPError(400, reason="invalid required field: data")
+    first = data[0]
+    if not isinstance(first, Mapping):
+        raise tornado.web.HTTPError(400, reason="invalid required field: data")
+    ptype = first.get("type")
+    if not isinstance(ptype, str):
+        raise tornado.web.HTTPError(400, reason="invalid required field: data")
+    if "opts" in req and not isinstance(req["opts"], Mapping):
+        raise tornado.web.HTTPError(400, reason="invalid field: opts")
+    is_visdom_type = ptype in _NATIVE_CONTENT_TYPES and "content" in first
+    if (
+        ptype == "embeddings"
+        and is_visdom_type
+        and not isinstance(first["content"], Mapping)
+    ):
+        raise tornado.web.HTTPError(400, reason="invalid required field: content")
+    if not is_visdom_type and "layout" not in req:
+        raise tornado.web.HTTPError(400, reason="missing required field: layout")
+
+
 class PostHandler(BaseHandler):
     @check_auth
     @check_readonly
     async def post(self):
-        req = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
+        req = _decode_json_body(
+            self.request.body, blank_body_reason="request body must be valid JSON"
         )
 
         if req.get("func") is not None:
@@ -114,7 +153,8 @@ class PostHandler(BaseHandler):
                 "but it is no longer officially supported."
             )
 
-        eid = extract_eid(req)
+        _validate_event_payload(req)
+        eid = _validated_eid(req)
         await ensure_env_loaded(self, eid)
 
         await self.dispatch(self, req, eid)
