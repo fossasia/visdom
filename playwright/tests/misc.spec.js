@@ -8,6 +8,7 @@
  */
 
 const { spawnSync } = require('child_process');
+const { randomUUID } = require('node:crypto');
 const path = require('path');
 const { test, expect } = require('@playwright/test');
 const { getPythonExecutable, runDemo } = require('../support/helpers');
@@ -36,6 +37,78 @@ test.describe('Misc Tests', () => {
     await page.goto(`/env/${encodeURIComponent(env)}`);
 
     await expect(page.locator('.react-grid-item')).toHaveCount(1);
+  });
+
+  const postPane = async (request, data) => {
+    const response = await request.post('/events', { data });
+    expect(response.ok()).toBe(true);
+  };
+
+  for (const name of ['run#1', 'what?x=1', 'a%20b', 'x%23y']) {
+    test(`an env named ${name} opens with its own pane`, async ({
+      page,
+      request,
+    }) => {
+      const id = randomUUID().slice(0, 8);
+      const env = `${name}_${id}`;
+      const marker = `url-env-pane-${id}`;
+      try {
+        await postPane(request, {
+          eid: env,
+          win: 'marker',
+          data: [{ type: 'text', content: marker }],
+        });
+        await page.goto(`/env/${encodeURIComponent(env)}`);
+
+        const panes = page.locator('.layout .react-grid-item');
+        await expect(panes).toHaveCount(1);
+        await expect(panes).toContainText(marker);
+      } finally {
+        // Soft, so a failed cleanup does not hide why the test failed.
+        const deleted = await request.post('/delete_env', {
+          data: { eid: env },
+        });
+        expect.soft(deleted.ok()).toBe(true);
+      }
+    });
+  }
+
+  test('comparing an env whose name contains # merges its plot', async ({
+    page,
+    request,
+  }) => {
+    // Keep env names within 25 characters: past that, the server labels
+    // merged traces by number instead of by env name.
+    const id = randomUUID().slice(0, 8);
+    const normal = `normal-env_${id}`;
+    const special = `run#1_${id}`;
+    const envs = [normal, special];
+    try {
+      for (const [eid, name, y] of [
+        [normal, 'normal-loss', [1, 2]],
+        [special, 'run-loss', [3, 4]],
+      ]) {
+        await postPane(request, {
+          eid,
+          win: 'loss',
+          opts: { title: 'shared loss' },
+          data: [{ type: 'scatter', mode: 'lines', name, x: [1, 2], y }],
+          layout: {},
+        });
+      }
+      await page.goto(`/compare/${envs.map(encodeURIComponent).join('+')}`);
+
+      const plot = page.locator('.layout .js-plotly-plot');
+      await expect(plot).toHaveCount(1);
+      await expect
+        .poll(() => plot.evaluate((el) => el.data?.map((t) => t.name)))
+        .toEqual([`${normal}_normal-loss`, `${special}_run-loss`]);
+    } finally {
+      for (const eid of envs) {
+        const deleted = await request.post('/delete_env', { data: { eid } });
+        expect.soft(deleted.ok()).toBe(true);
+      }
+    }
   });
 
   const createSavedTextPane = (env, marker) => {

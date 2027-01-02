@@ -279,7 +279,7 @@ const ApiProvider = ({ children }) => {
     }
     if (envIDs.length == 1) {
       $.post(
-        correctPathname() + 'env/' + envIDs[0],
+        correctPathname() + 'env/' + encodeURIComponent(envIDs[0]),
         JSON.stringify({
           sid: sessionInfo.id,
         })
@@ -290,7 +290,9 @@ const ApiProvider = ({ children }) => {
       });
     } else if (envIDs.length > 1) {
       $.post(
-        correctPathname() + 'compare/' + envIDs.join('+'),
+        correctPathname() +
+          'compare/' +
+          envIDs.map(encodeURIComponent).join('+'),
         JSON.stringify({
           sid: sessionInfo.id,
           show_all: !!showAll,
