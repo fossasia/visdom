@@ -387,7 +387,10 @@ test.describe('Test Export Env as HTML', () => {
           floodColor: flood && flood.getAttribute('flood-color'),
           compositeOperator: composite && composite.getAttribute('operator'),
           shadowDx: shadow && shadow.getAttribute('dx'),
-          kernel: matrix && matrix.getAttribute('kernelmatrix'),
+          matrixFound: Boolean(matrix),
+          kernelAttrs: matrix
+            ? Array.from(matrix.attributes, (a) => a.name + '=' + a.value).join(' ')
+            : null,
           html: pane.innerHTML,
         };
       });
@@ -405,7 +408,10 @@ test.describe('Test Export Env as HTML', () => {
       expect(result.floodColor).toBe('red');
       expect(result.compositeOperator).toBe('in');
       expect(result.shadowDx).toBe('1');
-      expect(result.kernel).toBe('1');
+      expect(result.matrixFound).toBe(true);
+      // SVG attribute names are case sensitive in the DOM and the HTML parser
+      // re-cases kernelmatrix to kernelMatrix, so compare without case.
+      expect(result.kernelAttrs.toLowerCase()).toContain('kernelmatrix=1');
     });
 
   test('shows toast notification when all panes are closed before export', async ({
