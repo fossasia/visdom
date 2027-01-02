@@ -47,6 +47,7 @@ import warnings
 import time
 import errno
 from collections import OrderedDict
+from fractions import Fraction
 from collections.abc import Mapping
 from io import BytesIO, StringIO
 from functools import wraps
@@ -284,6 +285,26 @@ def _audio_sample_rate(rate, channels):
 
 def isndarray(n):
     return isinstance(n, (np.ndarray))
+
+
+def _frame_rate(fps):
+    # PyAV wants an int or Fraction, but OpenCV and others give fps as a float.
+    if not fps:
+        return fps  # None or 0 keeps PyAV's default rate, as before
+    if isinstance(fps, numbers.Rational):
+        rate = Fraction(int(fps.numerator), int(fps.denominator))
+    else:
+        fps = float(fps)
+        if not math.isfinite(fps):
+            raise ValueError("fps should be a finite number, got %r" % fps)
+        # Up to 1001 keeps NTSC rates exact, e.g. 29.97002997 -> 30000/1001.
+        rate = Fraction(fps).limit_denominator(1001)
+        if rate <= 0:
+            raise ValueError("fps is too small to encode, got %r" % fps)
+    if max(rate.numerator, rate.denominator) > 2**31 - 1:
+        # the encoder keeps both in 32 bits
+        raise ValueError("fps is too large to encode, got %r" % fps)
+    return rate
 
 
 from visdom.utils.shared_utils import NanSafeEncoder
@@ -4369,7 +4390,7 @@ class Visdom(object):
         content = BytesIO()
         container = av.open(content, "w", "mp4")
 
-        stream = container.add_stream("h264", rate=fps)
+        stream = container.add_stream("h264", rate=_frame_rate(fps))
         stream.height = tensor.shape[1] + pad_h
         stream.width = tensor.shape[2] + pad_w
         stream.pix_fmt = "yuv420p"
@@ -4406,7 +4427,7 @@ class Visdom(object):
         The function does not support any plot-specific `opts`. The following
         video `opts` are supported:
 
-        - `opts.fps`: FPS for the video (`integer` > 0; default = 25)
+        - `opts.fps`: FPS for the video (`number` > 0, e.g. 30 or 29.97; default = 25)
         - `opts.autoplay`: whether to autoplay the video when ready (`boolean`; default = `false`)
         - `opts.loop`: whether to loop the video (`boolean`; default = `false`)
         - `opts.caption`: caption to display below the player (`string`; optional)
@@ -4457,6 +4478,9 @@ class Visdom(object):
         )
         if opts.get("caption"):
             videodata += "<p>%s</p>" % html.escape(str(opts["caption"]))
+        fps = opts["fps"]
+        if isnum(fps) and not isinstance(fps, (int, float, np.number)):
+            opts = dict(opts, fps=float(fps))  # json can't send a Fraction or Decimal
         return self.text(text=videodata, win=win, env=env, opts=opts)
 
     @pytorch_wrap
