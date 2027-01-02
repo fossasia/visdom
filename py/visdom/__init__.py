@@ -1862,7 +1862,11 @@ def _embed_size(value):
                 "iframe dimensions must be a CSS length, got {0!r}".format(value)
             )
         return text
-    if not math.isfinite(value):
+    try:
+        finite = math.isfinite(value)
+    except (TypeError, OverflowError):
+        finite = False
+    if not finite:
         # nan and inf are Numbers that survive the comparison below -- nan
         # fails every comparison, inf passes -- and would format into a
         # 'nanpx' / 'infpx' length the browser drops on the floor.

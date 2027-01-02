@@ -118,6 +118,28 @@ class TestShow:
         with pytest.raises(ValueError, match="number or a CSS length"):
             _client().show(width=value)
 
+    @pytest.mark.parametrize("value", [1 + 2j, complex(5, 0)], ids=str)
+    def test_a_complex_dimension_is_refused(self, value):
+        with pytest.raises(ValueError, match="must be finite"):
+            _client().show(height=value)
+
+    def test_decimal_dimensions(self):
+        from decimal import Decimal
+
+        assert "height:100px;" in _client().show(height=Decimal("100"))._repr_html_()
+        assert "height:12.5px;" in _client().show(height=Decimal("12.5"))._repr_html_()
+        with pytest.raises(ValueError, match="must be finite"):
+            _client().show(height=Decimal("Infinity"))
+        with pytest.raises(ValueError, match="must be finite"):
+            _client().show(height=Decimal("NaN"))
+        with pytest.raises(ValueError, match="must be positive"):
+            _client().show(height=Decimal("-5"))
+
+    @pytest.mark.parametrize("value", [10**400, -(10**400)], ids=["pos", "neg"])
+    def test_overflowing_int_dimensions_are_refused(self, value):
+        with pytest.raises(ValueError, match="must be finite"):
+            _client().show(height=value)
+
     @pytest.mark.parametrize(
         "value", ["600px", "40VH", "calc(100vh - 200px)", "auto", "fit-content"]
     )
