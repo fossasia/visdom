@@ -35,6 +35,25 @@ async function readCapturedHtml(page) {
   });
 }
 
+// Read the lines Plotly drew and name each one after the nodes it connects.
+async function renderedEdges(page) {
+  return page.evaluate(() => {
+    const coords = (text) => text.match(/-?\d+(?:\.\d+)?/g).map(Number);
+    const nodes = [
+      ...document.querySelectorAll('.scatterlayer path.point'),
+    ].map((point) => coords(point.getAttribute('transform')));
+    const nodeAt = (x, y) =>
+      nodes.findIndex(([nx, ny]) => Math.hypot(nx - x, ny - y) < 1);
+    return [...document.querySelectorAll('.scatterlayer path.js-line')]
+      .map((line) => {
+        const path = coords(line.getAttribute('d'));
+        const ends = [nodeAt(path[0], path[1]), nodeAt(...path.slice(-2))];
+        return ends.sort().join('-');
+      })
+      .sort();
+  });
+}
+
 test.describe('Test Export Env as HTML', () => {
   test.beforeEach(async ({ page }) => {
     await page.goto('/');
@@ -80,6 +99,63 @@ test.describe('Test Export Env as HTML', () => {
     expect(html).toContain('"type"');
     expect(html).toContain('"data"');
     expect(html).toContain(env);
+  });
+
+  test('exported network graph keeps its edges', async ({
+    page,
+    context,
+    request,
+  }) => {
+    const env = `export_network_${Date.now()}`;
+    // Same payload as vis.graph([(0, 1), (1, 2), (2, 3)]): nodes have no id.
+    // A chain, unlike a triangle, also shows edges joined to the wrong nodes.
+    const response = await request.post('/events', {
+      data: {
+        eid: env,
+        win: 'network',
+        data: [
+          {
+            type: 'network',
+            content: {
+              nodes: [0, 1, 2, 3].map((name) => ({
+                name,
+                label: String(name),
+              })),
+              edges: [
+                { source: 0, target: 1, label: '0-1' },
+                { source: 1, target: 2, label: '1-2' },
+                { source: 2, target: 3, label: '2-3' },
+              ],
+            },
+          },
+        ],
+        opts: { title: 'network' },
+      },
+    });
+    expect(response.ok()).toBe(true);
+
+    // Once the links are drawn, D3 has replaced the edge indices with nodes.
+    await page.goto(`/env/${env}`);
+    await expect(page.locator('.Network_Div .node')).toHaveCount(4);
+    await expect(page.locator('.Network_Div .link')).toHaveCount(3);
+
+    await stubBlobCapture(page);
+    await page.locator(EXPORT_BUTTON).click();
+    const html = await readCapturedHtml(page);
+
+    // Serve Plotly from Visdom so the test does not depend on the CDN.
+    const plotly = await request.get('/static/js/plotly-plotly.min.js');
+    expect(plotly.ok()).toBe(true);
+    const exported = await context.newPage();
+    await exported.route('https://cdn.plot.ly/**', (route) =>
+      route.fulfill({ response: plotly })
+    );
+    await exported.setContent(html);
+
+    await expect(exported.locator('.scatterlayer path.point')).toHaveCount(4);
+    await expect
+      .poll(() => renderedEdges(exported))
+      .toEqual(['0-1', '1-2', '2-3']);
   });
 
   test('shows toast notification when all panes are closed before export', async ({
