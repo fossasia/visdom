@@ -216,6 +216,7 @@ const App = () => {
   const _envReloadInFlight = useRef(false);
   const tagsSaveVersionRef = useRef({});
   const pendingResizesRef = useRef(new Map());
+  const maxAcceptedResizeSeqRef = useRef(new Map());
   const resizeSeqRef = useRef(0);
   const pendingEnvSavesRef = useRef(new Map());
   const refusedEnvSavesRef = useRef(new Map());
@@ -1672,6 +1673,12 @@ const App = () => {
       const validServerItem = hasValidDims(serverItem) ? serverItem : null;
       const normalizedSeq =
         typeof seq === 'number' && Number.isInteger(seq) ? seq : null;
+      const resizeKey = `${eid}\0${win}`;
+      const maxAcceptedSeq =
+        maxAcceptedResizeSeqRef.current.get(resizeKey) || 0;
+      if (normalizedSeq !== null && normalizedSeq <= maxAcceptedSeq) {
+        return;
+      }
       const queue = pendingResizesRef.current.get(win);
       let matchingPending = null;
       let acceptedPriorResize = false;
@@ -1720,6 +1727,12 @@ const App = () => {
           }
           if (acceptedIdx !== -1) {
             acceptedPriorResize = true;
+            if (queue[acceptedIdx].seq > maxAcceptedSeq) {
+              maxAcceptedResizeSeqRef.current.set(
+                resizeKey,
+                queue[acceptedIdx].seq
+              );
+            }
             const matchedEntry = matchIdx !== -1 ? queue[matchIdx] : null;
             for (let i = acceptedIdx; i >= 0; i--) {
               if (queue[i].eid === eid && !queue[i].superseded) {
@@ -1752,9 +1765,15 @@ const App = () => {
         }
       }
       const hasNewerOwner = Boolean(
-        queue && queue.some((entry) => entry.eid === eid && !entry.superseded)
+        queue &&
+          queue.some(
+            (entry) =>
+              entry.eid === eid &&
+              !entry.superseded &&
+              (matchingPending == null || entry.seq > matchingPending.seq)
+          )
       );
-      if (normalizedSeq !== null && !matchingPending && hasNewerOwner) {
+      if (normalizedSeq !== null && hasNewerOwner) {
         return;
       }
       if (matchingPending && matchingPending.superseded) {
@@ -1762,6 +1781,15 @@ const App = () => {
           return;
         }
       }
+      let hasOtherActiveResize = false;
+      pendingResizesRef.current.forEach((otherQueue) => {
+        otherQueue.forEach((entry) => {
+          if (entry.eid === eid && !entry.superseded) {
+            hasOtherActiveResize = true;
+          }
+        });
+      });
+      let originSavedView = false;
       let nextLayoutID = null;
       if (
         matchingPending &&
@@ -1772,17 +1800,17 @@ const App = () => {
           nextLayoutID = DEFAULT_LAYOUT;
         } else {
           const envLayouts = latestRef.current.storeMeta.layoutLists.get(eid);
-          nextLayoutID =
+          const originLayoutID =
             matchingPending.layoutID === DEFAULT_LAYOUT ||
             (envLayouts && envLayouts.has(matchingPending.layoutID))
               ? matchingPending.layoutID
               : DEFAULT_LAYOUT;
+          originSavedView = originLayoutID !== DEFAULT_LAYOUT;
+          nextLayoutID = hasOtherActiveResize ? DEFAULT_LAYOUT : originLayoutID;
         }
       }
-      const isRestoringSavedView =
-        nextLayoutID != null && nextLayoutID !== DEFAULT_LAYOUT;
       let source = null;
-      if (isRestoringSavedView && hasValidDims(matchingPending.item)) {
+      if (originSavedView && hasValidDims(matchingPending.item)) {
         source = matchingPending.item;
       } else {
         source =
@@ -1790,7 +1818,7 @@ const App = () => {
           (matchingPending && hasValidDims(matchingPending.item)
             ? matchingPending.item
             : null);
-        if (isRestoringSavedView) {
+        if (originSavedView && !hasValidDims(matchingPending.item)) {
           nextLayoutID = DEFAULT_LAYOUT;
         }
       }

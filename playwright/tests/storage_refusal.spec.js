@@ -1908,6 +1908,290 @@ test.describe('Storage refusal UI rollback', () => {
     expect(refused[0].seq).not.toBe(refused[1].seq);
   });
 
+  test('does not let delayed pending resize refusal undo newer accepted resize', async ({
+    page,
+    request,
+  }, testInfo) => {
+    const eid = 'refusal-resize-pending-seq-' + Date.now();
+    const res = await request.post('/events', {
+      data: {
+        eid,
+        win: 'txt',
+        data: [{ type: 'text', content: 'pending seq resize' }],
+      },
+    });
+    expect(res.ok()).toBeTruthy();
+
+    let refuseEnabled = true;
+    let releaseFirst;
+    let firstItem = null;
+    const refused = await interceptStorageRefusal(
+      page,
+      testInfo,
+      (msg) => refuseEnabled && msg.cmd === 'layout_item_update',
+      {
+        getGate: () =>
+          new Promise((resolve) => {
+            releaseFirst = resolve;
+          }),
+        getRefusalExtra: () => (firstItem ? { item: firstItem } : {}),
+      }
+    );
+
+    await page.goto('/env/' + eid);
+    const gridItem = page.locator('.layout .react-grid-item').first();
+    await expect(gridItem).toBeVisible();
+    await expect
+      .poll(() =>
+        page.evaluate(
+          (key) => JSON.parse(localStorage.getItem(key) || 'null'),
+          eid + '_txt'
+        )
+      )
+      .not.toBeNull();
+    firstItem = await page.evaluate(
+      (key) => JSON.parse(localStorage.getItem(key) || 'null'),
+      eid + '_txt'
+    );
+    const initialBox = await gridItem.boundingBox();
+
+    // First resize is refused and held while still pending (no view switch).
+    const h1 = await gridItem.locator('.react-resizable-handle').boundingBox();
+    await page.mouse.move(h1.x + h1.width / 2, h1.y + h1.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(h1.x + h1.width / 2 + 90, h1.y + 30, { steps: 4 });
+    await page.mouse.up();
+    await expect.poll(() => Boolean(releaseFirst)).toBe(true);
+
+    // Second resize of the same pane succeeds while resize #1 is still pending.
+    refuseEnabled = false;
+    let prevBox = await gridItem.boundingBox();
+    await expect
+      .poll(
+        async () => {
+          const nextBox = await gridItem.boundingBox();
+          const settled =
+            nextBox &&
+            prevBox &&
+            Math.abs(nextBox.width - prevBox.width) < 1 &&
+            Math.abs(nextBox.height - prevBox.height) < 1;
+          prevBox = nextBox;
+          return Boolean(settled);
+        },
+        { intervals: [200, 200, 200, 400] }
+      )
+      .toBe(true);
+    const h2 = await gridItem.locator('.react-resizable-handle').boundingBox();
+    await page.mouse.move(h2.x + h2.width / 2, h2.y + h2.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(h2.x + h2.width / 2 + 180, h2.y + 70, { steps: 5 });
+    await page.mouse.up();
+    await expect
+      .poll(async () => (await gridItem.boundingBox()).width)
+      .toBeGreaterThan(initialBox.width + 120);
+    let prevAcc = await gridItem.boundingBox();
+    await expect
+      .poll(
+        async () => {
+          const nextAcc = await gridItem.boundingBox();
+          const settled =
+            nextAcc &&
+            prevAcc &&
+            Math.abs(nextAcc.width - prevAcc.width) < 1 &&
+            Math.abs(nextAcc.height - prevAcc.height) < 1;
+          prevAcc = nextAcc;
+          return Boolean(settled);
+        },
+        { intervals: [200, 200, 200, 400] }
+      )
+      .toBe(true);
+    const acceptedBox = await gridItem.boundingBox();
+    let acceptedW = 0;
+    await expect
+      .poll(async () => {
+        const r = await request.get(
+          '/download_env?eid=' + encodeURIComponent(eid)
+        );
+        if (!r.ok()) return 0;
+        const body = await r.json();
+        acceptedW = body.reload && body.reload.txt ? body.reload.txt.w : 0;
+        return acceptedW;
+      })
+      .toBeGreaterThan(firstItem.w);
+
+    // Deliver the delayed refusal for pending resize #1;
+    // newer accepted width must stick.
+    releaseFirst();
+    await expect(page.getByText('out of storage').first()).toBeVisible();
+    await page.waitForTimeout(300);
+    expect(
+      Math.abs((await gridItem.boundingBox()).width - acceptedBox.width)
+    ).toBeLessThan(10);
+    const localW = await page.evaluate((key) => {
+      const parsed = JSON.parse(localStorage.getItem(key) || 'null');
+      return parsed ? parsed.w : -1;
+    }, eid + '_txt');
+    expect(localW).toBe(acceptedW);
+    const dl = await (
+      await request.get('/download_env?eid=' + encodeURIComponent(eid))
+    ).json();
+    expect(dl.reload.txt.w).toBe(acceptedW);
+    expect(refused).toHaveLength(1);
+    expect(Number.isInteger(refused[0].seq)).toBe(true);
+  });
+
+  test('keeps view on current when pane A resize succeeds and pane B resize is refused', async ({
+    page,
+    request,
+  }, testInfo) => {
+    const eid = 'refusal-two-pane-accept-refuse-' + Date.now();
+    for (const [win, content] of [
+      ['paneA', 'pane A accepted'],
+      ['paneB', 'pane B refused'],
+    ]) {
+      const res = await request.post('/events', {
+        data: { eid, win, data: [{ type: 'text', content }] },
+      });
+      expect(res.ok()).toBeTruthy();
+    }
+
+    let refuseEnabled = false;
+    let markViewSaved;
+    const viewSaved = new Promise((resolve) => {
+      markViewSaved = resolve;
+    });
+    const refused = await interceptStorageRefusal(
+      page,
+      testInfo,
+      (msg) => refuseEnabled && msg.cmd === 'layout_item_update',
+      {
+        onServerMessage: (raw) => {
+          try {
+            const parsed = JSON.parse(raw);
+            if (parsed.command === 'layout_update') {
+              const layouts = JSON.parse(parsed.data || '{}');
+              if (layouts[eid] && layouts[eid].wide) {
+                markViewSaved();
+              }
+            }
+          } catch {
+            // ignore non-JSON frames
+          }
+        },
+      }
+    );
+
+    await page.goto('/env/' + eid);
+    const panes = page.locator('.layout .react-grid-item');
+    await expect(panes).toHaveCount(2);
+    const paneA = panes.filter({ hasText: 'pane A accepted' }).first();
+    const paneB = panes.filter({ hasText: 'pane B refused' }).first();
+    await expect(paneA).toBeVisible();
+    await expect(paneB).toBeVisible();
+    const baseA = await paneA.boundingBox();
+    const baseB = await paneB.boundingBox();
+
+    // Save current layout as view "wide" (becomes active).
+    const viewSection = page.locator(
+      '[role="dialog"][aria-labelledby="env-manager-title"] section[aria-label="Views"]'
+    );
+    await page.locator('button[title="Manage Views"]').click();
+    await viewSection.locator('#view-name').fill('wide');
+    await viewSection.getByRole('button', { name: 'Fork' }).click();
+    await viewSaved;
+    await viewSection.locator('#view-name').press('Escape');
+    await expect(viewSection).toHaveCount(0);
+    await expect(page.locator('#viewDropdown')).toContainText('wide');
+
+    // Capture initial persisted width of paneA before resizing it.
+    const baseADownload = await request.get(
+      '/download_env?eid=' + encodeURIComponent(eid)
+    );
+    const baseABody = baseADownload.ok() ? await baseADownload.json() : {};
+    const baseAW =
+      baseABody.reload && baseABody.reload.paneA
+        ? baseABody.reload.paneA.w
+        : 0;
+
+    // Resize pane A and let it succeed (view switches to "current").
+    const hA = await paneA.locator('.react-resizable-handle').boundingBox();
+    await page.mouse.move(hA.x + hA.width / 2, hA.y + hA.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(hA.x + hA.width / 2 + 120, hA.y + 40, { steps: 5 });
+    await page.mouse.up();
+    await expect(page.locator('#viewDropdown')).toContainText('current');
+    await expect
+      .poll(async () => (await paneA.boundingBox()).width)
+      .toBeGreaterThan(baseA.width + 40);
+    let prevA = await paneA.boundingBox();
+    await expect
+      .poll(
+        async () => {
+          const nextA = await paneA.boundingBox();
+          const settled =
+            nextA &&
+            prevA &&
+            Math.abs(nextA.width - prevA.width) < 1 &&
+            Math.abs(nextA.height - prevA.height) < 1;
+          prevA = nextA;
+          return Boolean(settled);
+        },
+        { intervals: [200, 200, 200, 400] }
+      )
+      .toBe(true);
+    const acceptedA = await paneA.boundingBox();
+    await expect
+      .poll(async () => {
+        const r = await request.get(
+          '/download_env?eid=' + encodeURIComponent(eid)
+        );
+        if (!r.ok()) return 0;
+        const body = await r.json();
+        return body.reload && body.reload.paneA ? body.reload.paneA.w : 0;
+      })
+      .toBeGreaterThan(baseAW);
+
+    // Wait for pane B to settle after pane A expands,
+    // then refuse pane B's resize.
+    let prevB = await paneB.boundingBox();
+    await expect
+      .poll(
+        async () => {
+          const nextB = await paneB.boundingBox();
+          const settled =
+            nextB &&
+            prevB &&
+            Math.abs(nextB.x - prevB.x) < 1 &&
+            Math.abs(nextB.y - prevB.y) < 1;
+          prevB = nextB;
+          return Boolean(settled);
+        },
+        { intervals: [250, 250, 250, 500] }
+      )
+      .toBe(true);
+    refuseEnabled = true;
+    const handleB = paneB.locator('.react-resizable-handle');
+    await handleB.scrollIntoViewIfNeeded();
+    const hB = await handleB.boundingBox();
+    await page.mouse.move(hB.x + hB.width / 2, hB.y + hB.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(hB.x + hB.width / 2 + 120, hB.y + 40, { steps: 5 });
+    await page.mouse.up();
+
+    await expect(page.getByText('out of storage').first()).toBeVisible();
+    await expect
+      .poll(async () =>
+        Math.abs((await paneB.boundingBox()).width - baseB.width)
+      )
+      .toBeLessThan(10);
+    expect(
+      Math.abs((await paneA.boundingBox()).width - acceptedA.width)
+    ).toBeLessThan(10);
+    await expect(page.locator('#viewDropdown')).toContainText('current');
+    expect(refused).toHaveLength(1);
+    expect(refused[0].win).toBe('paneB');
+  });
+
   test('removes unsaved raw env alias when canonical env already exists', async ({
     page,
     request,
