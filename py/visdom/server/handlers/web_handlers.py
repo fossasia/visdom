@@ -158,8 +158,10 @@ class PostHandler(BaseHandler):
         await self.dispatch(self, req, eid)
 
     @staticmethod
-    async def dispatch(handler, args, eid):
-        if not await scalar_history.write_if_archived(handler, args, eid):
+    async def dispatch(handler, args, eid, *, check_target=None):
+        if not await scalar_history.write_if_archived(
+            handler, args, eid, check_target=check_target
+        ):
             register_window(handler, window(args), eid)
 
 
@@ -1547,9 +1549,9 @@ class UpdateHandler(BaseHandler):
         await self.dispatch(self, args, eid)
 
     @staticmethod
-    async def dispatch(handler, args, eid):
+    async def dispatch(handler, args, eid, *, check_target=None):
         if not await scalar_history.write_if_archived(
-            handler, args, eid, update_handler=UpdateHandler
+            handler, args, eid, update_handler=UpdateHandler, check_target=check_target
         ):
             UpdateHandler.wrap_func(handler, args)
 

@@ -143,7 +143,9 @@ async def _publish_replot(handler, eid, pane, old):
     handler.write_text(pane["id"])
 
 
-async def write_if_archived(handler, args, eid, *, update_handler=None):
+async def write_if_archived(
+    handler, args, eid, *, update_handler=None, check_target=None
+):
     """Handle an archive write, leaving ordinary plots on the synchronous path."""
     creating = update_handler is None
     opts = args.get("opts") or {}
@@ -176,6 +178,8 @@ async def write_if_archived(handler, args, eid, *, update_handler=None):
     # once there is no holder or waiter.
     with hold_envs(handler, [eid]), watch_env_deletes(handler, eid) as watch:
         async with locks.setdefault(key, asyncio.Lock()):
+            if check_target is not None:
+                check_target()
             if watch.deleted:
                 raise HTTPError(409, reason="environment was deleted")
             old = _pane(handler, eid, win)
@@ -254,6 +258,8 @@ async def write_if_archived(handler, args, eid, *, update_handler=None):
             await run_on_storage_executor(
                 handler, _append, handler.env_path, eid, pane["history_id"], name, trace
             )
+            if check_target is not None:
+                check_target()
             if watch.deleted or _pane(handler, eid, win) is not old:
                 raise HTTPError(409, reason="window changed while archiving")
             if creating:

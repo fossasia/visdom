@@ -38,13 +38,16 @@ from visdom.tracking.restore import (
     validate_delay,
 )
 from visdom.utils.server_utils import (
+    LazyEnvData,
     broadcast_envs,
     check_auth,
     check_readonly_message,
     ensure_env_loaded,
     escape_eid,
+    hold_envs,
     run_on_storage_executor,
     save_env_off_loop,
+    watch_env_deletes,
 )
 
 #: Root directory for run files. Override with ``VISDOM_TRACKING_DIR``.
@@ -106,24 +109,28 @@ class _CaptureHandler:
         self.written.clear()
 
 
-async def _replay_calls_paced(calls, send, delay=None):
+async def _replay_calls_paced(calls, send, delay=None, *, check_target):
     """Replay calls with async delays so the Tornado loop stays responsive."""
     delay = validate_delay(delay)
     errors = []
     replayed = 0
     last_index = len(calls) - 1
     for index, call in enumerate(calls):
+        check_target()
         # Calls are validated up front. Await each dispatch so the next append
         # sees the pane published by the preceding archive write.
         msg, endpoint = call["msg"], call["endpoint"]
         try:
             await send(msg, endpoint)
+        except _RunTargetChangedError:
+            raise
         except Exception as exc:
             errors.append(
                 f"{endpoint} (win={msg['win']!r}) failed: {type(exc).__name__}: {exc}"
             )
         else:
             replayed += 1
+        check_target()
         if delay and index < last_index:
             await asyncio.sleep(delay)
     return {
@@ -140,6 +147,10 @@ class _RunTooLargeError(RunRestoreError):
 
 class _RunWorkspaceMismatchError(RunRestoreError):
     """Raised when a run belongs to a different workspace."""
+
+
+class _RunTargetChangedError(RunRestoreError):
+    """Raised when the target environment is deleted or replaced during replay."""
 
 
 def _check_run_workspace_ownership(
@@ -380,15 +391,80 @@ class RestoreRunHandler(BaseHandler):
         eid = escape_eid(eid or default_target_eid(calls, metadata, None))
         calls = retarget_calls(calls, eid)
 
-        await ensure_env_loaded(self, eid)
-        capture = _CaptureHandler(self)
-        summary = await _replay_calls_paced(
-            calls,
-            lambda msg, endpoint: self._dispatch_call(capture, msg, endpoint, eid),
-            delay=delay,
-        )
+        try:
+            # A paced replay yields to other requests. Keep the watch even
+            # after a delete completes so subsequent calls cannot resurrect it.
+            with watch_env_deletes(self, eid) as delete_watch, hold_envs(self, [eid]):
+                target = self.state.get(eid)
+                # /win_data can replace all panes without replacing the env.
+                panes = None
+                # Read the marker without materialising a cold env on the loop.
+                pane_revision = (
+                    target.pane_map_revision
+                    if isinstance(target, LazyEnvData)
+                    else None
+                )
 
-        await save_env_off_loop(self, eid)
+                def check_target():
+                    if delete_watch.deleted:
+                        raise _RunTargetChangedError(
+                            "target environment was deleted during replay"
+                        )
+                    if (
+                        self.state.get(eid) is not target
+                        or (
+                            pane_revision is not None
+                            and target.pane_map_revision != pane_revision
+                        )
+                        or (panes is not None and target["jsons"] is not panes)
+                    ):
+                        raise _RunTargetChangedError(
+                            "target environment was replaced during replay"
+                        )
+
+                async def dispatch(msg, endpoint):
+                    nonlocal target, panes
+                    try:
+                        response = await self._dispatch_call(
+                            capture, msg, endpoint, eid, check_target
+                        )
+                    except _RunTargetChangedError:
+                        raise
+                    except Exception:
+                        # A synchronous rejection can still create an empty env.
+                        # An async failure with no response cannot claim one.
+                        if target is None and capture.written:
+                            target = self.state.get(eid)
+                            if target is not None:
+                                panes = target["jsons"]
+                        else:
+                            check_target()
+                        raise
+                    if target is None:
+                        target = self.state.get(eid)
+                        if target is not None:
+                            panes = target["jsons"]
+                    return response
+
+                await ensure_env_loaded(self, eid)
+                check_target()
+                if target is not None:
+                    panes = target["jsons"]
+                capture = _CaptureHandler(self)
+                summary = await _replay_calls_paced(
+                    calls,
+                    dispatch,
+                    delay=delay,
+                    check_target=check_target,
+                )
+                check_target()
+                if target is not None:
+                    await save_env_off_loop(self, eid)
+                    check_target()
+        except _RunTargetChangedError as e:
+            self.set_status(409)
+            self.write_json({"error": str(e), "eid": eid})
+            return
         broadcast_envs(self)
 
         summary.update(
@@ -402,14 +478,14 @@ class RestoreRunHandler(BaseHandler):
         )
         self.write_json(summary)
 
-    async def _dispatch_call(self, capture, msg, endpoint, eid):
+    async def _dispatch_call(self, capture, msg, endpoint, eid, check_target):
         """Dispatch one captured call through the normal server handlers."""
         from visdom.server.handlers.web_handlers import PostHandler, UpdateHandler
 
         capture.reset()
         msg = dict(msg, eid=eid)
         dispatcher = {"events": PostHandler, "update": UpdateHandler}[endpoint]
-        await dispatcher.dispatch(capture, msg, eid)
+        await dispatcher.dispatch(capture, msg, eid, check_target=check_target)
 
         expected_win = msg.get("win")
         response = capture.written[-1] if capture.written else None
