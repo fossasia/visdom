@@ -68,3 +68,60 @@ print(lost)
     await expect(page.locator('.layout .window')).toHaveCount(4);
   });
 });
+
+test('closing a pane also closes it in other tabs', async ({
+  page,
+  context,
+}) => {
+  const env = `closepane_${Math.floor(Math.random() * 1e6)}`;
+  run(env, 'draw()');
+  const other = await context.newPage();
+  for (const tab of [page, other]) {
+    await tab.goto(`/env/${env}`);
+    await expect(tab.locator('.layout .window')).toHaveCount(4);
+  }
+
+  await page
+    .locator('.layout .window')
+    .first()
+    .locator('button[title="close"]')
+    .click();
+
+  await expect(page.locator('.layout .window')).toHaveCount(3);
+  await expect(other.locator('.layout .window')).toHaveCount(3);
+
+  await other.locator('button[title="Undo Close"]').click();
+  await expect(page.locator('.layout .window')).toHaveCount(4);
+  await expect(other.locator('.layout .window')).toHaveCount(4);
+});
+
+test('closing a pane also closes it for a viewer', async ({
+  page,
+  context,
+}) => {
+  const env = `closepane_${Math.floor(Math.random() * 1e6)}`;
+  run(env, 'draw()');
+  const viewer = await context.newPage();
+  // register this tab as read-only, as the server does for a viewer
+  await viewer.addInitScript(() => {
+    const parse = JSON.parse;
+    JSON.parse = (...args) => {
+      const message = parse(...args);
+      if (message?.command === 'register') message.readonly = true;
+      return message;
+    };
+  });
+  for (const tab of [page, viewer]) {
+    await tab.goto(`/env/${env}`);
+    await expect(tab.locator('.layout .window')).toHaveCount(4);
+  }
+
+  // the viewer itself still can't close a pane
+  const close = '.layout .window button[title="close"]';
+  await viewer.locator(close).first().click();
+  await expect(viewer.locator('.layout .window')).toHaveCount(4);
+
+  await page.locator(close).first().click();
+  await expect(page.locator('.layout .window')).toHaveCount(3);
+  await expect(viewer.locator('.layout .window')).toHaveCount(3);
+});

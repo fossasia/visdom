@@ -137,6 +137,26 @@ def test_close_broadcasts_the_undo_count(env):
     assert undo_state["count"] == 1
 
 
+def test_close_reaches_every_browser_showing_the_environment(env):
+    sub, other, elsewhere = open_sub(env), open_sub(env), open_sub(env)
+    sub.eid = other.eid = "expt"
+
+    send(sub, cmd="close", eid="expt", data="win_0")
+
+    assert last(sub, "close")["data"] == "win_0"
+    assert last(other, "close")["data"] == "win_0"
+    assert "close" not in commands(elsewhere)
+
+
+def test_close_of_an_unknown_pane_is_not_broadcast(env):
+    sub = open_sub(env)
+    sub.eid = "expt"
+
+    send(sub, cmd="close", eid="expt", data="ghost")
+
+    assert "close" not in commands(sub)
+
+
 def test_close_escapes_the_environment_id(app):
     """A slash in the eid is escaped before the state lookup."""
     app.state["a_b"] = {"jsons": {"win_0": pane()}, "reload": {}}
