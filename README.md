@@ -1463,7 +1463,7 @@ The following `opts` are supported:
 - `opts.columnnames`: `list` or `ndarray` containing x-axis labels
 - `opts.rownames`   : `list` or `ndarray` containing y-axis labels
 - `opts.layoutopts` : `dict` of any additional options that the graph backend accepts for a layout. For example `layoutopts = {'plotly': {'legend': {'x':0, 'y':0}}}`.
-- `opts.nancolor`   : color for plotting `NaN`s. If this is `None`, `NaN`s will be plotted as transparent. (`string`; default = `None`)
+- `opts.nancolor`   : color for `NaN` and masked cells. If this is `None`, missing cells are transparent. (`string`; default = `None`)
 
 #### vis.confusion_matrix
 This function draws a confusion matrix for classification evaluation.

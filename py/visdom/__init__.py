@@ -5599,7 +5599,7 @@ class Visdom(object):
         - `opts.xmax`    : clip maximum value (`number`; default = `X:max()`)
         - `opts.columnnames`: `list` or `ndarray` containing x-axis labels
         - `opts.rownames`: `list` or `ndarray` containing y-axis labels
-        - `opts.nancolor`: if not None, color for plotting nan
+        - `opts.nancolor`: color for NaN and masked cells
                            (`string`; default = `None`)
         """
         validUpdateValues = [
@@ -5666,7 +5666,7 @@ class Visdom(object):
             # nan is plotted as transparent, so we just plot another trace as
             # background, before plotting real data.
             nantrace = {
-                "z": np.zeros_like(X).tolist(),
+                "z": np.zeros_like(X, subok=False).tolist(),
                 "x": data[0]["x"],
                 "y": data[0]["y"],
                 "type": "heatmap",

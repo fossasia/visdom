@@ -16,10 +16,13 @@ update. Every one of those branches is driven here over HTTP.
 """
 
 import unittest
+from pathlib import Path
 
+import numpy as np
 import pytest
 
 from testutils.http import VisdomHTTPTestCase
+from visdom import Visdom
 
 pytestmark = pytest.mark.integration
 
@@ -140,6 +143,27 @@ class TestHeatmapReplace(PlotUpdateTestCase):
         trace = self.traces(win)[0]
         self.assertEqual(trace["x"], ["only"])
         self.assertEqual(trace["y"], ["one"])
+
+    def test_replace_with_nancolor_keeps_masked_values_above_background(self):
+        client = Visdom(
+            offline=True, log_to_filename=str(Path(self.env_path) / "client.log")
+        )
+
+        def send(payload, endpoint):
+            payload["eid"] = payload["eid"] or "main"
+            response = self.post_json("/" + endpoint, payload)
+            self.assertEqual(response.code, 200)
+            return response.body.decode()
+
+        client._send = send
+        win = client.heatmap(np.array([[5.0, 6.0]]))
+        for value in (1.0, 2.0):
+            X = np.ma.array([[value, 9.0]], mask=[[False, True]])
+            client.heatmap(X, win=win, update="replace", opts={"nancolor": "red"})
+            background, data = self.traces(win)
+            self.assertEqual(background["colorscale"], [[0, "red"], [1, "red"]])
+            self.assertEqual(background["z"], [[0.0, 0.0]])
+            self.assertEqual(data["z"], [[value, None]])
 
 
 class TestHeatmapMismatch(PlotUpdateTestCase):
