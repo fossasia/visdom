@@ -176,6 +176,32 @@ def test_image_normalize_of_a_flat_image_is_black(capture_send):
     assert set(np.unique(pixels)) == {0}
 
 
+@pytest.mark.parametrize("dtype", [np.int16, np.int32, np.int64, np.uint16])
+def test_image_clips_non_uint8_integer_arrays_to_uint8(capture_send, dtype):
+    """Non-uint8 integer arrays are clipped to [0, 255] and converted to uint8."""
+    raw = np.array([[0, 127], [255, 300]], dtype=dtype)
+    if np.issubdtype(dtype, np.signedinteger):
+        raw[0, 0] = -10
+    sent = capture_send(lambda v: v.image(raw))
+    _, pixels = decode(sent)
+    assert pixels.tolist() == [[0, 127], [255, 255]]
+
+
+def test_image_converts_bool_arrays_to_black_and_white(capture_send):
+    """Boolean arrays map False -> 0 and True -> 255, matching Visdom.gif()."""
+    sent = capture_send(
+        lambda v: v.image(np.array([[False, True], [True, False]], dtype=bool))
+    )
+    _, pixels = decode(sent)
+    assert pixels.tolist() == [[0, 255], [255, 0]]
+
+
+def test_image_rejects_unsupported_dtype(offline_client):
+    """Unsupported dtypes such as complex64 raise a clear TypeError."""
+    with pytest.raises(TypeError, match="Unsupported tensor dtype for image"):
+        offline_client.image(np.ones((2, 2), dtype=np.complex64))
+
+
 @pytest.mark.parametrize("quality", [0, 80.0, np.int64(80), 100])
 def test_image_encodes_as_jpeg_when_a_quality_is_given(capture_send, quality):
     with patch.object(
