@@ -47,6 +47,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Optional, Union
+from urllib.parse import urlsplit
 
 
 CONDITION_GT = ">"
@@ -61,7 +62,15 @@ THRESHOLD_CONDITIONS = (CONDITION_GT, CONDITION_LT, CONDITION_EQ)
 VALID_CONDITIONS = THRESHOLD_CONDITIONS + (CONDITION_NAN, CONDITION_STALLED)
 
 ACTION_TOAST = "toast"
-VALID_ACTIONS = (ACTION_TOAST,)
+ACTION_WEBHOOK = "webhook"
+VALID_ACTIONS = (ACTION_TOAST, ACTION_WEBHOOK)
+
+# The schemes a webhook may be posted to.
+WEBHOOK_SCHEMES = ("http", "https")
+
+# A url is user input kept on the record, so it is bounded the way the message
+# is. Browsers stop caring somewhere above 2000 characters and so does this.
+MAX_URL_LENGTH = 2000
 
 GOAL_MIN = "min"
 GOAL_MAX = "max"
@@ -385,6 +394,50 @@ def condition_name(text: Any) -> str:
     return parse_condition(candidate)[0]
 
 
+def parse_webhook_url(text: Any) -> str:
+    """The url a webhook rule posts to, refusing everything it is not.
+
+    Shape only: a scheme this server speaks, a host to send it to, no
+    credentials, and a length. *Whether* that host may be reached is a
+    different question with a different answer, asked by
+    :mod:`visdom.server.webhooks` -- it depends on the flags the server was
+    started with rather than on the rule, so the same rule is legal on one
+    server and refused on another, and a rule reloaded from a record written
+    before those flags changed still has to parse.
+    """
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError(
+            "the {0!r} action needs a url to post to".format(ACTION_WEBHOOK)
+        )
+    url = text.strip()
+    if len(url) > MAX_URL_LENGTH:
+        raise ValueError(
+            "a webhook url is limited to {0} characters".format(MAX_URL_LENGTH)
+        )
+
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname
+        # Read only because a bad port raises here, not in the split.
+        parsed.port
+    except ValueError as error:
+        raise ValueError("{0!r} is not a url: {1}".format(url, error))
+
+    if parsed.scheme not in WEBHOOK_SCHEMES:
+        raise ValueError(
+            "a webhook url must be {0}, got {1!r}".format(
+                " or ".join(WEBHOOK_SCHEMES), parsed.scheme or url
+            )
+        )
+    if "@" in parsed.netloc:
+        # They would be stored in the record, and they can disguise the host:
+        # https://hooks.example.com@attacker.example/ goes to attacker.example.
+        raise ValueError("a webhook url must not carry credentials")
+    if not host:
+        raise ValueError("{0!r} names no host to post to".format(url))
+    return url
+
+
 @dataclass
 class Alert:
     """One alert rule, with the state that decides when it fires.
@@ -401,6 +454,8 @@ class Alert:
     ``goal`` says which way the metric improves. Left out, it is ``"min"``,
     which suits a loss; a metric that should rise, such as accuracy, needs
     ``goal="max"`` or the rule will count every gain as a stall.
+    ``url`` is the same shape of rule for ``action``: required by ``webhook``
+    and refused by ``toast``, which posts nowhere.
 
     ``for_steps`` composes with ``patience`` on a stall watch: the streak
     counts observations that are already past patience, so a stall held for
@@ -420,6 +475,7 @@ class Alert:
     goal: Optional[str] = None
     action: str = ACTION_TOAST
     message: str = ""
+    url: str = ""
     created_at: float = field(default_factory=time.time)
     streak: int = 0
     fire_count: int = 0
@@ -521,6 +577,18 @@ class Alert:
         self.last_fired_step = _optional_int(self.last_fired_step, "last_fired_step")
         self.best = _optional_number(self.best, "best")
 
+        if self.url is None:
+            self.url = ""
+        if self.action == ACTION_WEBHOOK:
+            self.url = parse_webhook_url(self.url)
+        elif self.url != "":
+            # Only an empty string means no url; [] and 0 are refused.
+            raise ValueError(
+                "a url applies to the {0!r} action only; {1!r} posts nowhere".format(
+                    ACTION_WEBHOOK, self.action
+                )
+            )
+
     @property
     def rule_id(self) -> tuple:
         """What makes two rules the same rule.
@@ -563,6 +631,7 @@ class Alert:
             "goal": self.goal,
             "action": self.action,
             "message": self.message,
+            "url": self.url,
             "created_at": self.created_at,
             "streak": self.streak,
             "fire_count": self.fire_count,
@@ -571,6 +640,16 @@ class Alert:
             "best": self.best,
             "since_best": self.since_best,
         }
+
+    def to_public_dict(self) -> dict:
+        """The rule as a read returns it, with the webhook's path and query cut.
+
+        For Slack and Discord the secret is in the path of the URL, so anyone
+        who can read an environment could copy it and post to that channel.
+        The server keeps the full URL, which it needs to post after a reload;
+        only the scheme and host are shown.
+        """
+        return public_rule(self.to_dict())
 
     @classmethod
     def from_dict(cls, data: Any) -> "Alert":
@@ -597,6 +676,7 @@ class Alert:
             goal=data.get("goal"),
             action=data.get("action", ACTION_TOAST),
             message=data.get("message", ""),
+            url=data.get("url", ""),
             created_at=data.get("created_at", time.time()),
             streak=data.get("streak", 0),
             fire_count=data.get("fire_count", 0),
@@ -605,6 +685,44 @@ class Alert:
             best=data.get("best"),
             since_best=data.get("since_best", 0),
         )
+
+
+# Stands in for the part of a webhook url that a read leaves out.
+HIDDEN_PATH = "/***"
+
+
+def public_url(url: Any) -> Any:
+    """``url`` as an API response shows it, with all but scheme and host hidden.
+
+    ``HIDDEN_PATH`` marks a url that has more to it, so that sending a read
+    back can be told from naming the bare host. An IPv6 host keeps its brackets.
+    """
+    if not isinstance(url, str) or not url:
+        return url
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        return None
+    if not parts.scheme or not host:
+        return None
+    if ":" in host:
+        host = "[{0}]".format(host)
+    bare = parts.netloc.lower() == host and parts.path in ("", "/")
+    hidden = not bare or parts.query or parts.fragment
+    return "{0}://{1}{2}".format(parts.scheme, host, HIDDEN_PATH if hidden else "")
+
+
+def is_hidden_url(url: Any) -> bool:
+    """Whether ``url`` is the form a read shows in place of a longer one."""
+    return isinstance(url, str) and url.endswith(HIDDEN_PATH) and public_url(url) == url
+
+
+def public_rule(data: Any) -> Any:
+    """A copy of one stored rule dict with its webhook URL made public."""
+    if not isinstance(data, dict) or not data.get("url"):
+        return data
+    return dict(data, url=public_url(data["url"]))
 
 
 @dataclass(frozen=True)
@@ -662,6 +780,7 @@ def build_alert(
     goal: Any = None,
     action: Any = ACTION_TOAST,
     message: Any = None,
+    url: Any = None,
     threshold: Any = None,
 ) -> Alert:
     """An :class:`Alert` from the written form a caller sends.
@@ -680,6 +799,7 @@ def build_alert(
         goal=goal,
         action=ACTION_TOAST if action is None else action,
         message=message,
+        url=url,
     )
 
 

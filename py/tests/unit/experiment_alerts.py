@@ -335,16 +335,15 @@ class TestAlertValidation:
         with pytest.raises(ValueError):
             build_alert("loss", "stalled", goal=goal)
 
-    @pytest.mark.parametrize("action", ["webhook", "email", "", None])
-    def test_only_the_delivered_action_is_accepted(self, action):
-        # The webhook action is a separate change: refusing it here is what
-        # keeps a caller from configuring a delivery that silently never
-        # happens.
-        if action is None:
-            assert build_alert("loss", "nan", action=action).action == ACTION_TOAST
-            return
+    @pytest.mark.parametrize("action", ["email", "toasted", "", 7])
+    def test_an_unknown_action_is_refused(self, action):
+        # An action nobody delivers is a rule configured to do nothing, which
+        # is worse than a refusal: it looks armed on the record.
         with pytest.raises(ValueError):
             build_alert("loss", "nan", action=action)
+
+    def test_the_action_defaults_to_the_toast(self):
+        assert build_alert("loss", "nan", action=None).action == ACTION_TOAST
 
     def test_a_message_is_trimmed_and_bounded(self):
         assert build_alert("loss", "nan", message="  diverged  ").message == "diverged"
@@ -451,6 +450,109 @@ class TestAlertValidation:
             Alert.from_dict({"metric": "loss", "condition": "nan", "streak": "3"})
         with pytest.raises(ValueError):
             Alert.from_dict({"metric": "loss", "condition": "nan", "best": "low"})
+
+
+class TestWebhookRules:
+    """The url half of a rule: required by one action and refused by the other.
+
+    None of this asks whether the server may *reach* the host -- that answer
+    comes from the flags the server was started with, so it lives next to the
+    request in ``visdom.server.webhooks`` and is tested there. What a rule
+    owes on its own is a url that is a url.
+    """
+
+    def test_a_webhook_rule_keeps_its_url(self):
+        alert = build_alert(
+            "loss", "nan", action="webhook", url="  https://hooks.example.com/t  "
+        )
+        assert alert.action == "webhook"
+        assert alert.url == "https://hooks.example.com/t"
+
+    @pytest.mark.parametrize("url", [None, "", "   "])
+    def test_a_webhook_rule_needs_a_url(self, url):
+        with pytest.raises(ValueError):
+            build_alert("loss", "nan", action="webhook", url=url)
+
+    def test_a_toast_rule_refuses_a_url(self):
+        # Like patience without a stall watch, a url that is never used.
+        with pytest.raises(ValueError):
+            build_alert("loss", "nan", url="https://hooks.example.com/t")
+
+    def test_a_toast_rule_has_an_empty_url(self):
+        assert build_alert("loss", "nan").url == ""
+        assert build_alert("loss", "nan", url=None).url == ""
+        assert build_alert("loss", "nan", url="").url == ""
+
+    @pytest.mark.parametrize("url", [[], {}, 0, False, ()])
+    def test_a_toast_rule_refuses_a_url_that_is_not_a_string(self, url):
+        # Falsy, so a truth test would wave it through and store a list as the
+        # url of a rule that posts nowhere.
+        with pytest.raises(ValueError):
+            build_alert("loss", "nan", url=url)
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "file:///etc/passwd",
+            "ftp://hooks.example.com/t",
+            "javascript:alert(1)",
+            "hooks.example.com/t",
+        ],
+    )
+    def test_only_http_and_https_are_posted_to(self, url):
+        with pytest.raises(ValueError):
+            build_alert("loss", "nan", action="webhook", url=url)
+
+    def test_credentials_in_a_url_are_refused(self):
+        # https://hooks.example.com@attacker.example/ is a request to
+        # attacker.example, and a secret on the experiment record besides.
+        with pytest.raises(ValueError):
+            build_alert(
+                "loss",
+                "nan",
+                action="webhook",
+                url="https://hooks.example.com@attacker.example/t",
+            )
+
+    @pytest.mark.parametrize(
+        "url", ["https://", "https:///t", "http://[notanaddress]/t", "http://h:70000/"]
+    )
+    def test_a_url_the_stdlib_cannot_take_apart_is_refused(self, url):
+        # A bad bracketed address and a bad port raise from an accessor.
+        with pytest.raises(ValueError):
+            build_alert("loss", "nan", action="webhook", url=url)
+
+    def test_a_url_is_bounded(self):
+        with pytest.raises(ValueError):
+            build_alert(
+                "loss",
+                "nan",
+                action="webhook",
+                url="https://hooks.example.com/" + "t" * 2100,
+            )
+
+    def test_a_webhook_rule_round_trips_through_its_dict(self):
+        alert = build_alert(
+            "loss", "> 2.0", action="webhook", url="https://hooks.example.com/t"
+        )
+        restored = Alert.from_dict(alert.to_dict())
+        assert restored.to_dict() == alert.to_dict()
+        assert restored.url == "https://hooks.example.com/t"
+
+    def test_a_record_written_before_webhooks_loads_with_no_url(self):
+        assert Alert.from_dict({"metric": "loss", "condition": "nan"}).url == ""
+
+    def test_a_stored_webhook_rule_with_a_bad_url_is_refused_on_load(self):
+        # A hand-edited record must not become a request the server makes.
+        with pytest.raises(ValueError):
+            Alert.from_dict(
+                {
+                    "metric": "loss",
+                    "condition": "nan",
+                    "action": "webhook",
+                    "url": "file:///etc/passwd",
+                }
+            )
 
 
 # --------------------------------------------------------------------- fold --
@@ -1060,10 +1162,30 @@ class TestExperimentRules:
         first.set_alert(rule)
         second.set_alert(rule)
 
-        assert first.get_alerts("loss")[0] is not second.get_alerts("loss")[0]
-        feed(first.get_alerts("loss")[0], [2.5])
-        assert first.get_alerts("loss")[0].fire_count == 1
-        assert second.get_alerts("loss")[0].fire_count == 0
+        # the attached rules themselves are what observations fold into
+        assert first.alerts[0] is not second.alerts[0]
+        feed(first.alerts[0], [2.5])
+        assert first.alerts[0].fire_count == 1
+        assert second.alerts[0].fire_count == 0
+
+    def test_get_alerts_hands_back_detached_copies(self):
+        # Editing a rule read with get_alerts must not reach the attached one,
+        # and an edit that is refused leaves the attached rule as it was.
+        experiment = Experiment(env_id="run-7")
+        experiment.set_alert(build_alert("loss", "> 2.0", for_steps=2))
+        feed(experiment.alerts[0], [2.5])
+
+        read = experiment.get_alerts("loss")[0]
+        assert read is not experiment.alerts[0]
+        assert read.streak == 1
+        read.threshold = 9.0
+        read.for_steps = 0
+        assert experiment.alerts[0].threshold == 2.0
+        with pytest.raises(ValueError):
+            experiment.set_alert(read)
+        assert experiment.alerts[0].threshold == 2.0
+        assert experiment.alerts[0].streak == 1
+        assert experiment.alerts[0].for_steps == 2
 
     def test_a_rule_loaded_from_the_record_keeps_the_streak_it_was_saved_with(
         self,
@@ -1073,7 +1195,7 @@ class TestExperimentRules:
         # where it left off rather than re-arming every rule it reloads.
         experiment = Experiment(env_id="run-7")
         experiment.set_alert(build_alert("loss", "> 2.0", for_steps=2))
-        feed(experiment.get_alerts("loss")[0], [2.5])
+        feed(experiment.alerts[0], [2.5])
 
         restored = Experiment.from_dict(json.loads(json.dumps(experiment.to_dict())))
         assert restored.get_alerts("loss")[0].streak == 1
@@ -1342,3 +1464,51 @@ def test_package_exports_the_alert_api():
     for name in ("Alert", "build_alert", "parse_condition", "condition_name"):
         assert getattr(experiments, name) is getattr(alerts, name)
         assert name in experiments.__all__
+
+
+# ---------------------------------------------- public webhook URL form --
+
+
+class TestPublicWebhookUrl:
+    @pytest.mark.parametrize(
+        "url, expected",
+        [
+            (
+                "https://hooks.slack.com/services/T/B/secret",
+                "https://hooks.slack.com/***",
+            ),
+            ("https://hooks.example.com:8443/t?k=v", "https://hooks.example.com/***"),
+            ("https://hooks.example.com:8443", "https://hooks.example.com/***"),
+            ("https://hooks.example.com?k=v", "https://hooks.example.com/***"),
+            ("http://[::1]:9000/hook", "http://[::1]/***"),
+            ("https://user:pw@hooks.example.com/t", "https://hooks.example.com/***"),
+            ("https://hooks.example.com", "https://hooks.example.com"),
+            ("http://[::1]/", "http://[::1]"),
+        ],
+    )
+    def test_only_the_scheme_and_host_are_shown(self, url, expected):
+        from visdom.experiments.alerts import public_url
+
+        assert public_url(url) == expected
+
+    def test_a_comparison_accepts_an_experiment_whose_to_dict_takes_no_arguments(
+        self,
+    ):
+        from visdom.experiments.compare import build_comparison
+
+        class Plain:
+            env_id = "run"
+            params = []
+            metrics = []
+            tags = []
+
+            def to_dict(self):
+                return {
+                    "env_id": "run",
+                    "alerts": [{"metric": "loss", "url": "https://h.example.com/s"}],
+                }
+
+        comparison = build_comparison([Plain()])
+        assert comparison["experiments"][0]["alerts"][0]["url"] == (
+            "https://h.example.com/***"
+        )

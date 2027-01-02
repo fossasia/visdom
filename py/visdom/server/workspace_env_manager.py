@@ -65,6 +65,7 @@ _INHERITED_SETTINGS = (
     "env_idle_seconds",
     "max_poll_queue_bytes",
     "max_poll_queue_messages",
+    "webhook_policy",
 )
 
 

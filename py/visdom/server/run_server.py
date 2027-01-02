@@ -97,6 +97,9 @@ def start_server(
     *,
     max_poll_queue_bytes=0,
     max_poll_queue_messages=0,
+    allow_webhooks=False,
+    webhook_hosts=(),
+    allow_local_webhooks=False,
 ):
     logging.info("Server started")
     # Reading the certificate before anything is constructed keeps a bad path
@@ -125,6 +128,9 @@ def start_server(
             max_poll_queue_messages=max_poll_queue_messages,
             internal_port=internal_port,
             internal_ssl_ctx=internal_ssl_ctx,
+            allow_webhooks=allow_webhooks,
+            webhook_hosts=webhook_hosts,
+            allow_local_webhooks=allow_local_webhooks,
         )
     )
 
@@ -225,6 +231,9 @@ async def _serve(
     *,
     max_poll_queue_bytes=0,
     max_poll_queue_messages=0,
+    allow_webhooks=False,
+    webhook_hosts=(),
+    allow_local_webhooks=False,
 ):
     """Build the server on a running loop, then serve until asked to stop.
 
@@ -244,6 +253,9 @@ async def _serve(
         eager_data_loading=eager_data_loading,
         save_interval=save_interval,
         save_threshold=save_threshold,
+        allow_webhooks=allow_webhooks,
+        webhook_hosts=webhook_hosts,
+        allow_local_webhooks=allow_local_webhooks,
         env_idle_seconds=env_idle_seconds,
         max_poll_queue_bytes=max_poll_queue_bytes,
         max_poll_queue_messages=max_poll_queue_messages,
@@ -458,6 +470,36 @@ def main(print_func=None):
         "Close the session on overflow. 0 disables the limit.",
     )
     parser.add_argument(
+        "-allow_webhooks",
+        default=False,
+        action="store_true",
+        help="Let alert rules post to a webhook when they fire. Off by "
+        "default: the url is written by whoever can reach the endpoint and "
+        "the server is what makes the request, so an upgrade adds no "
+        "outbound traffic until an operator asks for it. The hosts that may "
+        "be reached still have to be named with -webhook_hosts.",
+    )
+    parser.add_argument(
+        "-webhook_hosts",
+        metavar="webhook_hosts",
+        type=str,
+        default="",
+        help="Comma-separated hosts an alert webhook may be posted to, for "
+        "example 'hooks.slack.com,.example.com'. An entry with a leading dot "
+        "matches that domain and its subdomains. Empty (the default) refuses "
+        "every target, so this is required alongside -allow_webhooks.",
+    )
+    parser.add_argument(
+        "-allow_local_webhooks",
+        default=False,
+        action="store_true",
+        help="Allow webhook targets that are loopback, link-local or private "
+        "addresses. Refused by default, which is what keeps a rule from "
+        "reading a cloud metadata service. Only literal addresses and "
+        "localhost names are checked: a hostname in -webhook_hosts is posted "
+        "to wherever it resolves. Does not skip -webhook_hosts.",
+    )
+    parser.add_argument(
         "-env_idle_seconds",
         metavar="env_idle_seconds",
         type=int,
@@ -599,6 +641,9 @@ def main(print_func=None):
         internal_port=FLAGS.internal_port,
         internal_ssl_certfile=FLAGS.internal_ssl_certfile,
         internal_ssl_keyfile=FLAGS.internal_ssl_keyfile,
+        allow_webhooks=FLAGS.allow_webhooks,
+        webhook_hosts=FLAGS.webhook_hosts,
+        allow_local_webhooks=FLAGS.allow_local_webhooks,
     )
 
 

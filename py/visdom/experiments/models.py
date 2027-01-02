@@ -459,10 +459,15 @@ class Experiment:
         return attached
 
     def get_alerts(self, key: Optional[str] = None) -> list[Alert]:
-        """This experiment's rules, or only those watching ``key``."""
-        if key is None:
-            return list(self.alerts)
-        return [alert for alert in self.alerts if alert.key == key]
+        """This experiment's rules, or only those watching ``key``.
+
+        Each rule comes back as a detached copy, so an edit made to one before
+        it is set again cannot reach the rule attached here -- and a copy that
+        fails validation is refused by :meth:`set_alert` without the attached
+        rule having been touched.
+        """
+        rules = self.alerts if key is None else [a for a in self.alerts if a.key == key]
+        return [Alert.from_dict(alert.to_dict()) for alert in rules]
 
     def clear_alerts(self, key: str, condition: Optional[str] = None) -> int:
         """Drop ``key``'s rules; return how many were removed.
@@ -508,8 +513,12 @@ class Experiment:
         self.status = status
         self.finished_at = time.time()
 
-    def to_dict(self) -> dict:
+    def to_dict(self, public: bool = False) -> dict:
         """Return the JSON-serialisable dict stored under ``env["experiment"]``.
+
+        ``public`` gives the form an API response returns instead: each alert
+        rule comes out through :meth:`Alert.to_public_dict`, so a webhook's
+        secret path is never handed back. What is stored keeps the full URL.
 
         A series still in its stored form is handed back as it stands rather
         than rebuilt a dict at a time, so serialising an experiment costs the
@@ -533,7 +542,9 @@ class Experiment:
             "params": [p.to_dict() for p in self.params],
             "metrics": metric_data,
             "tags": [t.to_dict() for t in self.tags],
-            "alerts": [a.to_dict() for a in self.alerts],
+            "alerts": [
+                a.to_public_dict() if public else a.to_dict() for a in self.alerts
+            ],
         }
 
     @classmethod

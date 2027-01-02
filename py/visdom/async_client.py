@@ -68,7 +68,7 @@ from tornado.httpclient import AsyncHTTPClient, HTTPClientError, HTTPRequest
 from tornado.simple_httpclient import HTTPTimeoutError
 from tornado.websocket import websocket_connect
 
-from visdom import Visdom, _is_loopback
+from visdom import Visdom, _is_loopback, _may_resend
 
 logger = logging.getLogger(__name__)
 
@@ -328,7 +328,11 @@ class _AsyncTransport(object):
             # worked, so a server that is simply down still fails on the first
             # connect instead of costing two connect timeouts. A connection
             # that used to work and just got recycled is worth one retry.
-            if isinstance(e, ssl.SSLError) or not self._connected:
+            if (
+                isinstance(e, ssl.SSLError)
+                or not self._connected
+                or not _may_resend(url, data)
+            ):
                 raise _as_requests_error(e) from e
             logger.warning("Connection failed, retrying...")
             try:
@@ -961,6 +965,7 @@ _PROXIED = frozenset(
         "boxplot",
         "calibration_curve",
         "check_connection",
+        "clear_alert",
         "close",
         "compare_experiments",
         "confusion_matrix",
@@ -990,6 +995,7 @@ _PROXIED = frozenset(
         "images",
         "learning_curve",
         "line",
+        "list_alerts",
         "log_metrics",
         "matplot",
         "mesh",
@@ -1007,6 +1013,7 @@ _PROXIED = frozenset(
         "save_plotly_figure",
         "scatter",
         "search_experiments",
+        "set_alert",
         "set_tags",
         "set_window_data",
         "stem",

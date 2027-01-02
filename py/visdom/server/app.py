@@ -86,6 +86,7 @@ from visdom.server.handlers.web_handlers import (
     UserSettingsHandler,
 )
 from visdom.server.server_state import ServerState
+from visdom.server.webhooks import WebhookPolicy
 from visdom.server.defaults import (
     DEFAULT_BASE_URL,
     DEFAULT_ENV_PATH,
@@ -190,6 +191,9 @@ class Application(tornado.web.Application):
         *,
         max_poll_queue_bytes=0,
         max_poll_queue_messages=0,
+        allow_webhooks=False,
+        webhook_hosts=(),
+        allow_local_webhooks=False,
     ):
         self.eager_data_loading = eager_data_loading
         self.max_image_history = DEFAULT_MAX_IMAGE_HISTORY
@@ -217,6 +221,13 @@ class Application(tornado.web.Application):
         self.login_enabled = False
         self.last_access = time.time()
         self.wrap_socket = use_frontend_client_polling
+        # Built here, from the three flags, so that every handler reads one
+        # answer rather than three flags it has to combine the same way.
+        self.webhook_policy = WebhookPolicy(
+            enabled=allow_webhooks,
+            hosts=webhook_hosts,
+            allow_local=allow_local_webhooks,
+        )
 
         settings = dict(tornado_settings)
         # Polling wrappers are reaped by ``ServerState`` instead; this reaches
@@ -255,6 +266,7 @@ class Application(tornado.web.Application):
             max_plot_history=self.max_plot_history,
             save_interval=save_interval,
             save_threshold=save_threshold,
+            webhook_policy=self.webhook_policy,
             env_idle_seconds=env_idle_seconds,
             max_poll_queue_bytes=max_poll_queue_bytes,
             max_poll_queue_messages=max_poll_queue_messages,
