@@ -988,7 +988,7 @@ def _point_array(trace, path):
     return node if isinstance(node, list) else None
 
 
-def trim_plot_points(pane, ops=None):
+def trim_plot_points(pane, ops=None, *, append_starts=None):
     """Evict the same leading samples from coordinates and point attributes."""
     limit = pane.get("max_points")
     if type(limit) is not int or limit < 1 or pane.get("type") != "plot":
@@ -1072,7 +1072,9 @@ def trim_plot_points(pane, ops=None):
             count = min(expired, len(values))
             del values[:count]
             if ops is not None and count:
-                if count > len(values):
+                # Replace the array if every pre-append value expired.
+                start = append_starts.get(path) if append_starts else None
+                if count > len(values) or (start is not None and count >= start):
                     ops.append({"op": "replace", "path": path, "value": values[:]})
                 else:
                     ops.extend(
