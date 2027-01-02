@@ -186,31 +186,49 @@ def _replay_one(call: dict, send: Callable[[dict, str], Any]) -> Optional[str]:
 
     ``Visdom._send`` can return ``False`` on connection errors without
     raising, so treat that exact value as a failure too. Successful replay
-    handlers return the requested window id; any other response can be an
-    application-level refusal returned with HTTP 200.
+    handlers return the requested window id as a string (``str(win)``); any
+    other response can be an application-level refusal returned with HTTP 200.
     """
     endpoint = call.get("endpoint")
     msg = call.get("msg")
     if not endpoint or not isinstance(msg, dict):
         return "skipped malformed call: {0!r}".format(call)
+    send_msg = msg
+    expected = msg.get("win")
+    if (
+        endpoint == "update"
+        and isinstance(expected, int)
+        and not isinstance(expected, bool)
+    ):
+        send_msg = dict(msg, win=str(expected))
+        expected = send_msg["win"]
     try:
-        result = send(msg, endpoint)
+        result = send(send_msg, endpoint)
+        expected = send_msg.get("win")
         if result is False:
             return (
                 "{0} (win={1!r}) failed: send() returned False -- typically "
                 "a connection/SSL failure that this client's "
                 "`raise_exceptions` setting swallowed instead of "
-                "raising".format(endpoint, msg.get("win"))
+                "raising".format(endpoint, expected)
             )
-        if result != msg.get("win"):
+        if expected is not None and isinstance(result, str):
+            matched = result == str(expected)
+        else:
+            matched = (
+                not isinstance(result, bool)
+                and type(result) is type(expected)
+                and result == expected
+            )
+        if not matched:
             return (
                 "{0} (win={1!r}) failed: server returned {2!r}, expected the "
-                "window id".format(endpoint, msg.get("win"), result)
+                "window id".format(endpoint, expected, result)
             )
         return None
     except Exception as e:
         return "{0} (win={1!r}) failed: {2}: {3}".format(
-            endpoint, msg.get("win"), type(e).__name__, e
+            endpoint, expected, type(e).__name__, e
         )
 
 
