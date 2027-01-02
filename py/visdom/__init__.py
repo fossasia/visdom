@@ -238,6 +238,48 @@ class _KeySession(requests.Session):
         super().rebuild_auth(prepared_request, response)
 
 
+class ServerError(Exception):
+    """The server answered with an HTTP error status.
+
+    Raised by a client created with ``raise_exceptions=True``. ``status`` and
+    ``reason`` are the server's own, and ``body`` is the error page a client
+    without ``raise_exceptions`` returns instead. A refusal (401, 402, 403)
+    never raises it; it is only warned about. The constructor raises
+    ``ConnectionError`` for it instead, as it does for a server it can't reach.
+    """
+
+    def __init__(self, status, reason="", body=""):
+        reason = "" if reason is None else reason  # requests can report None
+        message = "{} {}".format(status, reason) if reason else str(status)
+        super().__init__(message)
+        self.status = status
+        self.reason = reason
+        self.body = body
+
+
+def _raise_for_status(status, reason, body):
+    """Raise :class:`ServerError` for an error status other than a refusal."""
+    if status >= 400 and status not in REFUSED_STATUSES:
+        raise ServerError(status, reason, body)
+
+
+def _raise_first(errors, what):
+    """Raise the first of ``errors``, once every call has been made."""
+    if len(errors) > 1:
+        logger.warning("%d %s failed; raising the first", len(errors), what)
+    if errors:
+        raise errors[0]
+
+
+def _json_object(text):
+    """``text`` decoded as a JSON object, or None if it isn't one."""
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 def isstr(s):
     return isinstance(s, (str,))
 
@@ -2097,7 +2139,17 @@ class Visdom(object):
         # storage for data associated with specific windows
 
         # Setup for online interactions
-        if not self._register_env(env):
+        try:
+            reached = self._register_env(env)
+        except ServerError as e:
+            # An error status here (a wrong base_url, a proxy, a crash) leaves no
+            # usable server either, so it raises the same ConnectionError.
+            raise ConnectionError(
+                "Could not connect to server at {}:{}: it answered {}.".format(
+                    _without_userinfo(self.server), self.port, e
+                )
+            ) from e
+        if not reached:
             # Without the userinfo: a notebook saves this message into the
             # .ipynb, which is no place for a password typed into server=.
             unreachable = "Could not connect to server at {}:{}.".format(
@@ -2541,6 +2593,17 @@ class Visdom(object):
         self._env_registered = reached and (status is None or status < 400)
         return reached
 
+    def _response_text(self, r):
+        """Return the body of ``r``, warning about a refusal.
+
+        With ``raise_exceptions`` set, any other error status raises
+        :class:`ServerError` instead.
+        """
+        self._note_refusal(r.status_code, r.text)
+        if self.raise_exceptions:
+            _raise_for_status(r.status_code, getattr(r, "reason", ""), r.text)
+        return r.text
+
     def _handle_post(self, url, data=None):
         """
         This function has the responsibility of sending the request to the
@@ -2554,8 +2617,7 @@ class Visdom(object):
         try:
             r = self.session.post(url, data=data, timeout=self.post_timeout)
             self._last_post_status = r.status_code
-            self._note_refusal(r.status_code, r.text)
-            return r.text
+            return self._response_text(r)
         except requests.exceptions.SSLError:
             raise
         except (requests.ConnectionError, requests.Timeout):
@@ -2571,8 +2633,7 @@ class Visdom(object):
                 self._session = None
             r = self.session.post(url, data=data, timeout=self.post_timeout)
             self._last_post_status = r.status_code
-            self._note_refusal(r.status_code, r.text)
-            return r.text
+            return self._response_text(r)
 
     def _send(
         self,
@@ -2940,7 +3001,14 @@ class Visdom(object):
         msg = {"params": params}
         if env is not None:
             msg["eid"] = env
-        return self._experiment_query(msg, "experiments/suggest")
+        try:
+            return self._experiment_query(msg, "experiments/suggest")
+        except ServerError as e:
+            # the stub's 501 reply is the documented return value; any other isn't
+            reply = _json_object(e.body) or {}
+            if e.status == 501 and reply.get("status") == "not_implemented":
+                return reply
+            raise
 
     def hparams(
         self, query=None, env_ids=None, mode=None, win=None, env=None, opts=None
@@ -3112,6 +3180,8 @@ class Visdom(object):
         """Delete a list of environments.
 
         Validate all environment ID types before sending any delete request.
+        A delete the server fails doesn't stop the others; with
+        raise_exceptions, the first ServerError is raised once all were sent.
         """
         if not isinstance(env_list, list):
             raise TypeError("env_list must be a list of strings")
@@ -3119,9 +3189,14 @@ class Visdom(object):
         for env in env_list:
             if not isinstance(env, str):
                 raise TypeError(f"Environment ID must be a string, got {type(env)}")
-        responses = []
+        responses, errors = [], []
         for env in env_list:
-            responses.append(self.delete_env(env))
+            try:
+                responses.append(self.delete_env(env))
+            except ServerError as e:
+                errors.append(e)
+                responses.append(e.body)
+        _raise_first(errors, "environment deletes")
         return responses
 
     def delete_env(self, env):
@@ -3203,7 +3278,15 @@ class Visdom(object):
         assert isinstance(env, str), "env should be a string"
         if self.offline:
             return None
-        response = self._send({"eid": env}, endpoint="env_state", quiet=True)
+        try:
+            response = self._send({"eid": env}, endpoint="env_state", quiet=True)
+        except ServerError as e:
+            # only the server's own reply for this env; any other 404 (a wrong
+            # workspace, a proxy) says nothing about it
+            missing = "env '{}' not found".format(_url_eid(env))
+            if e.status == 404 and (_json_object(e.body) or {}).get("error") == missing:
+                return None
+            raise
         parsed = self._parse_json_reply(response, dict)
         # A missing environment returns an error string, but a window named
         # "error" is a pane object in a successful environment snapshot.
@@ -3215,7 +3298,8 @@ class Visdom(object):
         """
         This function returns a bool indicating whether
         or not a window exists on the server already.
-        Returns None if something went wrong
+        Returns None if something went wrong; with raise_exceptions, an
+        error status from the server raises ServerError instead.
         """
         try:
             e = self._win_exists_wrap(win, env)
@@ -3235,9 +3319,12 @@ class Visdom(object):
         This function returns a bool indicating whether or
         not the server is connected.
         """
-        return (self.win_exists("") is not None) and (
-            self.socket_alive or not self.use_socket
-        )
+        try:
+            exists = self.win_exists("")
+        except ServerError:
+            # check_connection() answers False rather than raising
+            return False
+        return (exists is not None) and (self.socket_alive or not self.use_socket)
 
     def check_connection(self, timeout_seconds=0):
         """
@@ -3256,12 +3343,20 @@ class Visdom(object):
         """
         This function takes the contents of a visdom log and replays them to
         the current server to restore the state or handle any missing entries.
+
+        A call the server fails doesn't stop the replay; with raise_exceptions,
+        the first ServerError is raised once every line was sent.
         """
         with open(log_filename) as f:
             log_entries = f.readlines()
+        errors = []
         for entry in log_entries:
             endpoint, msg = json.loads(entry)
-            self._send(msg, endpoint, from_log=True)
+            try:
+                self._send(msg, endpoint, from_log=True)
+            except ServerError as e:
+                errors.append(e)
+        _raise_first(errors, "replayed calls")
 
     def restore_run(self, json_path, env=None, delay=None):
         """Replay plots from a run recorded with ``record_data=True``.

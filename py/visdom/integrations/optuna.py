@@ -25,6 +25,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import quote
 
+from visdom import ServerError
 from visdom.experiments.tags import MAX_TAGS_PER_ENV, normalize_tags
 from visdom.utils.server_utils import escape_eid
 
@@ -598,13 +599,14 @@ class OptunaCallback:
             "status": "finished" if state == "COMPLETE" else "failed",
         }
 
-    def _check_recorded(self, reply: Any, env: str) -> None:
+    def _check_recorded(self, reply: Any, env: str, status: Any = None) -> None:
         """Raise unless the reply is the stored experiment.
 
         ``True`` is the client's offline sentinel: nothing was sent, so there is
         nothing to confirm. A 4xx reply raises ``_WriteRejected`` with a reason
         that matches its status; no reply, a 429 or a 5xx raises
         ``RuntimeError``, since the server may still accept the write later.
+        ``status`` defaults to the client's status for the last request.
         """
         if reply is True or (isinstance(reply, Mapping) and "env_id" in reply):
             return
@@ -613,7 +615,8 @@ class OptunaCallback:
                 "visdom did not record it in env {!r}: the server could not be "
                 "reached".format(env)
             )
-        status = getattr(self.viz, "_last_response_status", None)
+        if status is None:
+            status = getattr(self.viz, "_last_response_status", None)
         if not isinstance(status, int) or isinstance(status, bool):
             status = None
         if status is not None and status >= 500:
@@ -651,12 +654,19 @@ class OptunaCallback:
             )
         )
 
+    def _send_checked(self, send: Any, *args: Any, **kwargs: Any) -> None:
+        """Send one write and raise unless the server recorded it."""
+        try:
+            reply, status = send(*args, **kwargs), None
+        except ServerError as error:
+            # raise_exceptions turns an error reply into ServerError
+            reply, status = error.body, error.status
+        self._check_recorded(reply, kwargs["env"], status)
+
     def _close_as_failed(self, trial: Any, env: str) -> None:
         """Mark a half-written trial failed, warning if that is refused too."""
         try:
-            self._check_recorded(
-                self.viz.finish_experiment(status="failed", env=env), env
-            )
+            self._send_checked(self.viz.finish_experiment, status="failed", env=env)
         except Exception as error:
             warnings.warn(
                 "OptunaCallback could not mark trial {} as failed: {}".format(
@@ -669,7 +679,7 @@ class OptunaCallback:
     def _write(self, missed: list, send: Any, *args: Any, **kwargs: Any) -> bool:
         """Send one write. A refusal raises; other failures go in ``missed``."""
         try:
-            self._check_recorded(send(*args, **kwargs), kwargs["env"])
+            self._send_checked(send, *args, **kwargs)
         except _WriteRejected:
             raise
         except Exception as error:

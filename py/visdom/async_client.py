@@ -68,7 +68,7 @@ from tornado.httpclient import AsyncHTTPClient, HTTPClientError, HTTPRequest
 from tornado.simple_httpclient import HTTPTimeoutError
 from tornado.websocket import websocket_connect
 
-from visdom import Visdom, _is_loopback
+from visdom import Visdom, _is_loopback, _raise_for_status
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +128,9 @@ class _AsyncTransport(object):
     cookie. Every method must be called on the event loop the client was
     created for.
     """
+
+    # Set by the client from its own raise_exceptions.
+    raise_exceptions = False
 
     def __init__(
         self,
@@ -310,7 +313,7 @@ class _AsyncTransport(object):
     # -- Public surface -------------------------------------------------------
 
     async def _post_response(self, url, data=None, *, skip_refusal=None):
-        """POST ``data`` to ``url`` and return ``(status_code, body_text)``.
+        """POST ``data`` to ``url`` and return ``(status_code, reason, body_text)``.
 
         Raises the ``requests`` exception the synchronous ``_send`` expects, so
         callers cannot tell which transport produced the failure. Any
@@ -336,18 +339,24 @@ class _AsyncTransport(object):
             except (OSError, HTTPClientError) as retry_error:
                 raise _as_requests_error(retry_error) from e
         self._connected = True
-        text = response.body.decode("utf-8") if response.body else ""
+        # 'replace', as requests does for r.text: an undecodable error page must
+        # still surface as a ServerError rather than a UnicodeDecodeError.
+        text = response.body.decode("utf-8", errors="replace") if response.body else ""
         if self.on_refusal is not None and self.on_refusal != skip_refusal:
             self.on_refusal(response.code, text)
-        return response.code, text
+        return response.code, getattr(response, "reason", ""), text
 
     async def post(self, url, data=None):
         """POST ``data`` to ``url`` and return the response body as text.
 
         Raises the ``requests`` exception the synchronous ``_send`` expects, so
-        callers cannot tell which transport produced the failure.
+        callers cannot tell which transport produced the failure. With
+        ``raise_exceptions`` set, an error status other than a refusal raises
+        ``ServerError``, as it does in the synchronous client.
         """
-        _, text = await self._post_response(url, data)
+        status, reason, text = await self._post_response(url, data)
+        if self.raise_exceptions:
+            _raise_for_status(status, reason, text)
         return text
 
     def close(self):
@@ -861,6 +870,11 @@ class _BridgedVisdom(Visdom):
             )
         if getattr(self._transport, "on_refusal", self) is None:
             self._transport.on_refusal = self._note_refusal
+        # An injected transport of another kind may not take new attributes.
+        if isinstance(self._transport, _AsyncTransport):
+            self._transport.raise_exceptions = bool(
+                getattr(self, "raise_exceptions", False)
+            )
         return self._transport
 
     def run_call(self, call, bound, args, kwargs):
@@ -907,7 +921,7 @@ class _BridgedVisdom(Visdom):
             if call is not None:
                 call.detach()
         if use_status_path:
-            status, text = result
+            status, reason, text = result
             self._last_post_status = status
             if (
                 transport.on_refusal is None
@@ -918,6 +932,9 @@ class _BridgedVisdom(Visdom):
                 # A custom or shared-transport on_refusal callback already ran
                 # on the event-loop thread; only record the worker's status.
                 self._last_response_status = status
+            # Raised here, once the status is recorded for this thread.
+            if self.raise_exceptions:
+                _raise_for_status(status, reason, text)
             return text
         return result
 

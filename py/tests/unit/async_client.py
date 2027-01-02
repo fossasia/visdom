@@ -37,7 +37,7 @@ from tornado.httpclient import AsyncHTTPClient, HTTPClientError, HTTPRequest
 from tornado.simple_httpclient import HTTPTimeoutError
 from tornado.testing import gen_test
 
-from visdom import async_client, Visdom
+from visdom import async_client, REFUSED_STATUSES, ServerError, Visdom
 from visdom.async_client import (
     AsyncVisdom,
     DEFAULT_MAX_CONCURRENCY,
@@ -271,9 +271,10 @@ def test_ssl_verify_false_disables_validation():
 
 
 class _FakeResponse(object):
-    def __init__(self, set_cookie=(), code=200, body=b""):
+    def __init__(self, set_cookie=(), code=200, body=b"", reason=""):
         self.code = code
         self.body = body
+        self.reason = reason
         self.headers = _FakeHeaders(list(set_cookie))
 
 
@@ -924,6 +925,210 @@ class TestAsyncVisdomErrors(tornado.testing.AsyncTestCase):
         client, _ = await make_client(SSLFailingTransport(), raise_exceptions=True)
         with pytest.raises(ConnectionError, match="ssl_verify=False"):
             await client.text("hello")
+
+    @staticmethod
+    def _answering_transport():
+        """A real transport whose server answers ``transport.answer``."""
+        transport = _AsyncTransport("http://localhost", 8097)
+        transport.answer = (200, b"")
+
+        async def _fetch(request):
+            code, body = transport.answer
+            return _FakeResponse(
+                code=code, body=body, reason="experiment 'a' is finished"
+            )
+
+        transport._fetch = _fetch
+        return transport
+
+    @gen_test
+    async def test_server_errors_raise_when_asked_to(self):
+        transport = self._answering_transport()
+        client, _ = await make_client(transport, raise_exceptions=True)
+        transport.answer = (409, b"<html>")
+        with pytest.raises(ServerError, match="409 experiment 'a' is finished"):
+            await client.log_metrics({"acc": 0.1}, step=2)
+
+    @gen_test
+    async def test_server_errors_keep_returning_the_page_otherwise(self):
+        transport = self._answering_transport()
+        client, _ = await make_client(transport, raise_exceptions=False)
+        transport.answer = (409, b"<html>")
+        assert await client.log_metrics({"acc": 0.1}, step=2) == "<html>"
+
+    @gen_test
+    async def test_a_refusal_never_raises_even_when_asked_to(self):
+        transport = self._answering_transport()
+        client, _ = await make_client(transport, raise_exceptions=True)
+        for status in REFUSED_STATUSES:
+            transport.answer = (status, b'{"detail": "read-only key"}')
+            assert await client.text("hi", win="w") == '{"detail": "read-only key"}'
+
+    @gen_test
+    async def test_a_refusal_is_delivered_once_and_other_errors_raise(self):
+        """To the client's own handler or a custom callback, never to both."""
+        for custom in (False, True):
+            transport = self._answering_transport()
+            delivered = []
+            if custom:
+                transport.on_refusal = lambda code, body: delivered.append(code)
+            client, _ = await make_client(transport, raise_exceptions=True)
+            delivered.clear()
+            with patch("visdom.logger.warning") as warn:
+                for status in REFUSED_STATUSES:
+                    transport.answer = (status, b"refused")
+                    assert await client.text("hi", win="w") == "refused"
+                    assert client.client._last_post_status == status
+                transport.answer = (409, b"<html>")
+                with pytest.raises(ServerError):
+                    await client.text("hi", win="w")
+            assert delivered == ([*REFUSED_STATUSES, 409] if custom else [])
+            assert warn.call_count == (0 if custom else len(REFUSED_STATUSES))
+
+    @gen_test
+    async def test_a_raised_status_is_recorded_for_the_calling_thread(self):
+        transport = self._answering_transport()
+        client, _ = await make_client(transport, raise_exceptions=True)
+        transport.answer = (409, b"<html>")
+        seen = []
+
+        def log(viz):
+            with pytest.raises(ServerError):
+                viz.text("hi", win="w")
+            seen.append((viz._last_response_status, viz._last_post_status))
+
+        await self.io_loop.run_in_executor(None, log, client.client)
+        assert seen == [(409, 409)]
+
+    @gen_test
+    async def test_clients_sharing_a_transport_keep_their_own_setting(self):
+        """The other client posts while this one still awaits its answer."""
+        transport = self._answering_transport()
+        raising, _ = await make_client(transport, raise_exceptions=True)
+        quiet, _ = await make_client(transport, raise_exceptions=False)
+        transport.answer = (409, b"<html>")
+        both, answer = asyncio.Event(), transport._fetch
+        waiting = []
+
+        async def _fetch(request):
+            waiting.append(request)
+            if len(waiting) == 2:
+                both.set()
+            await both.wait()
+            return await answer(request)
+
+        transport._fetch = _fetch
+        for first, second in ((raising, quiet), (quiet, raising)):
+            waiting.clear()
+            both.clear()
+            calls = {first: asyncio.ensure_future(first.text("hi", win="w"))}
+            await wait_until(lambda: waiting, "the first request never started")
+            calls[second] = asyncio.ensure_future(second.text("hi", win="w"))
+            assert await calls[quiet] == "<html>"
+            with pytest.raises(ServerError):
+                await calls[raising]
+
+    @gen_test
+    async def test_check_connection_is_false_rather_than_raising(self):
+        transport = self._answering_transport()
+        client, _ = await make_client(
+            transport, raise_exceptions=True, use_incoming_socket=False
+        )
+        transport.answer = (200, b"false")
+        assert await client.check_connection() is True
+        transport.answer = (502, b"<html>")
+        assert await client.check_connection() is False
+
+    @gen_test
+    async def test_create_raises_connection_error_for_an_error_status(self):
+        transport = self._answering_transport()
+        transport.answer = (502, b"<html>")
+        with pytest.raises(ConnectionError, match="it answered 502 ") as caught:
+            await AsyncVisdom.create(
+                transport=transport, raise_exceptions=True, use_incoming_socket=False
+            )
+        assert isinstance(caught.value.__cause__, ServerError)
+        assert caught.value.__cause__.status == 502
+
+    @gen_test
+    async def test_an_injected_transport_needs_no_new_attributes(self):
+        class SlottedTransport(object):
+            __slots__ = ()
+
+            async def post(self, url, data=None):
+                return "ok"
+
+            def close(self):
+                pass
+
+        for raise_exceptions in (None, False, True):
+            client = await AsyncVisdom.create(
+                transport=SlottedTransport(),
+                raise_exceptions=raise_exceptions,
+                use_incoming_socket=False,
+            )
+            assert await client.text("hi", win="w") == "ok"
+            await client.shutdown()
+
+    @gen_test
+    async def test_an_injected_transport_keeps_its_own_setting(self):
+        transport = RecordingTransport()
+        transport.raise_exceptions = "mine"
+        await make_client(transport, raise_exceptions=True)
+        assert transport.raise_exceptions == "mine"
+
+    @gen_test
+    async def test_a_server_error_from_an_injected_transport_is_raised(self):
+        def respond(url, data):
+            if url.endswith("/events"):
+                raise ServerError(409, "finished", "<html>")
+            return "ok"
+
+        client, _ = await make_client(
+            RecordingTransport(response=respond), raise_exceptions=True
+        )
+        with pytest.raises(ServerError, match="409 finished"):
+            await client.text("hi", win="w")
+
+    @gen_test
+    async def test_the_transport_raises_for_an_error_status(self):
+        transport = self._answering_transport()
+        transport.raise_exceptions = True
+        transport.answer = (409, b"<html>")
+        with pytest.raises(ServerError) as caught:
+            await transport.post("http://localhost:8097/experiments/log", "{}")
+        assert caught.value.status == 409
+        assert caught.value.body == "<html>"
+
+    @gen_test
+    async def test_the_transport_gives_an_empty_reason_when_there_is_none(self):
+        transport = _AsyncTransport("http://localhost", 8097)
+        transport.raise_exceptions = True
+
+        async def _fetch(request):
+            return _FakeResponse(code=502, body=b"<html>", reason=None)
+
+        transport._fetch = _fetch
+        with pytest.raises(ServerError) as caught:
+            await transport.post("http://localhost:8097/x", "{}")
+        assert caught.value.reason == ""
+        assert str(caught.value) == "502"
+
+    @gen_test
+    async def test_the_transport_returns_the_page_unless_asked_to_raise(self):
+        transport = self._answering_transport()
+        transport.answer = (409, b"<html>")
+        assert await transport.post("http://localhost:8097/x", "{}") == "<html>"
+
+    @gen_test
+    async def test_an_undecodable_error_page_still_raises_server_error(self):
+        """Decoded with replacement, as ``requests`` does for ``r.text``."""
+        transport = self._answering_transport()
+        transport.raise_exceptions = True
+        transport.answer = (409, b"<html>\xff</html>")
+        with pytest.raises(ServerError) as caught:
+            await transport.post("http://localhost:8097/experiments/log", "{}")
+        assert caught.value.body == "<html>�</html>"
 
 
 class TestAsyncVisdomLifecycle(tornado.testing.AsyncTestCase):
