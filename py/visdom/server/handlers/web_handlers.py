@@ -1794,7 +1794,9 @@ def _validated_win(args, required):
     try:
         return normalize_win_id(win)
     except ValueError as error:
-        raise tornado.web.HTTPError(400, reason=str(error)) from error
+        raise tornado.web.HTTPError(
+            400, reason="invalid required field: win"
+        ) from error
 
 
 class SaveHandler(BaseHandler):
