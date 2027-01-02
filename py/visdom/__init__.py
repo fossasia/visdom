@@ -3281,10 +3281,10 @@ class Visdom(object):
         try:
             response = self._send({"eid": env}, endpoint="env_state", quiet=True)
         except ServerError as e:
-            # the server's 404 for an env it doesn't have
-            if e.status == 404 and isinstance(
-                (_json_object(e.body) or {}).get("error"), str
-            ):
+            # only the server's own reply for this env; any other 404 (a wrong
+            # workspace, a proxy) says nothing about it
+            missing = "env '{}' not found".format(_url_eid(env))
+            if e.status == 404 and (_json_object(e.body) or {}).get("error") == missing:
                 return None
             raise
         parsed = self._parse_json_reply(response, dict)

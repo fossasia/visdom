@@ -120,6 +120,7 @@ class TestAsyncVisdomAgainstServer(AsyncClientTestCase):
     async def test_error_statuses_with_documented_answers_still_answer(self):
         client = await self.connect()
         assert await client.get_env_state("never_made") is None
+        assert await client.get_env_state(" never/made\n2 ") is None
         reply = await client.suggest_experiment()
         assert reply["status"] == "not_implemented"
 

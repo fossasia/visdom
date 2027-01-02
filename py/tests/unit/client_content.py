@@ -2119,10 +2119,23 @@ def test_get_env_state_of_a_missing_env_is_none(offline_client, raise_exceptions
     assert offline_client.get_env_state("gone") is None
 
 
+def test_get_env_state_matches_the_id_as_the_server_keys_it(offline_client):
+    offline_client.raise_exceptions = True
+    reply = json.dumps({"error": "env 'a_b-c' not found"})
+    _answering(offline_client, (404, "Not Found", reply))
+    assert offline_client.get_env_state(" a/b\nc ") is None
+
+
 @pytest.mark.parametrize(
     "status, text",
-    [(404, "<html>no such route</html>"), (404, TOO_DEEP), (500, NOT_FOUND)],
-    ids=["html", "too_deep", "500"],
+    [
+        (404, "<html>no such route</html>"),
+        (404, TOO_DEEP),
+        (404, '{"error": "Workspace missing"}'),
+        (404, json.dumps({"error": "env 'other' not found"})),
+        (500, NOT_FOUND),
+    ],
+    ids=["html", "too_deep", "workspace", "other_env", "500"],
 )
 def test_get_env_state_raises_for_other_errors(offline_client, status, text):
     offline_client.raise_exceptions = True
