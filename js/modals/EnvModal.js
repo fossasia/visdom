@@ -62,6 +62,7 @@ function EnvModal(props) {
   // change input / select value when activeEnv changes
   const show = task !== null;
   const [inputText, setInputText] = useState(activeEnv);
+  const [confirmingEnv, setConfirmingEnv] = useState(null);
   const [tagEnv, setTagEnv] = useState(activeEnv);
   const [tagRows, setTagRows] = useState([]);
   const [tagSaveStatus, setTagSaveStatus] = useState('idle');
@@ -74,6 +75,7 @@ function EnvModal(props) {
   useEffect(() => {
     tagSaveRequestRef.current += 1;
     setInputText(activeEnv);
+    setConfirmingEnv(null);
     setTagEnv(activeEnv || envList[0] || '');
     setTagSaveStatus('idle');
     setTagSaveError('');
@@ -82,6 +84,14 @@ function EnvModal(props) {
   useEffect(() => {
     setSelectedEnvs([]);
   }, [show]);
+
+  // The server saves the env under this form of the name.
+  const envName = (inputText || '').trim().replace(/[/\\]/g, '_');
+  const replacesEnv = envName !== activeEnv && envList.includes(envName);
+  const confirmingReplace = replacesEnv && confirmingEnv === envName;
+  let saveLabel = 'Fork';
+  if (envName === activeEnv) saveLabel = 'Save';
+  else if (replacesEnv) saveLabel = 'Replace';
 
   const activeTagValues = tags[tagEnv];
   useEffect(() => {
@@ -256,12 +266,40 @@ function EnvModal(props) {
             />
             <button
               className="btn btn-primary"
-              disabled={!(canWrite && inputText && inputText.length > 0)}
-              onClick={() => onEnvSave(inputText)}
+              disabled={!canWrite || !envName || confirmingReplace}
+              onClick={() =>
+                replacesEnv ? setConfirmingEnv(envName) : onEnvSave(envName)
+              }
             >
-              {envList.indexOf(inputText) >= 0 ? 'Save' : 'Fork'}
+              {saveLabel}
             </button>
           </div>
+          {confirmingReplace && (
+            <div className="env-replace-confirm" role="alert">
+              <p>
+                Environment &quot;{envName}&quot; already exists. Replacing it
+                permanently deletes its current panes.
+              </p>
+              <button
+                className="btn btn-default"
+                onClick={() => setConfirmingEnv(null)}
+                type="button"
+              >
+                Cancel
+              </button>
+              <button
+                className="btn btn-danger"
+                disabled={!canWrite}
+                onClick={() => {
+                  setConfirmingEnv(null);
+                  onEnvSave(envName);
+                }}
+                type="button"
+              >
+                Replace environment
+              </button>
+            </div>
+          )}
           <p className="env-field-hint">
             Enter a new name to fork the current environment.
           </p>

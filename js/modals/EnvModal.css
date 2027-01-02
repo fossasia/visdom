@@ -219,6 +219,16 @@
   margin-top: 8px;
   color: #a42c32;
 }
+.env-replace-confirm {
+  margin-top: 8px;
+}
+.env-replace-confirm p {
+  margin: 0 0 8px;
+  color: #a42c32;
+}
+.env-replace-confirm .btn {
+  margin-right: 8px;
+}
 .env-empty-tags {
   margin: 0;
   padding: 18px 12px;
