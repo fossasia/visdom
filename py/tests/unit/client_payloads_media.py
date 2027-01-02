@@ -999,6 +999,40 @@ def test_image_heatmap_alpha_controls_the_blend_strength(capture_send):
     assert (pixels == 200).all()
 
 
+@pytest.mark.parametrize("dtype", [np.uint8, np.float32])
+def test_image_heatmap_zero_strength_preserves_rgba_image(capture_send, dtype):
+    image = np.full((4, 2, 3), 200, dtype=np.uint8)
+    image[3] = [[0, 128, 255], [255, 64, 0]]
+    source = image if dtype == np.uint8 else image.astype(dtype) / 255
+
+    sent = capture_send(
+        lambda v: v.image_heatmap(source, np.ones((2, 3)), opts={"alpha": 0})
+    )
+
+    mimetype, pixels = decode(sent)
+    assert mimetype == "data:image/png;base64"
+    np.testing.assert_array_equal(pixels, image.transpose(1, 2, 0))
+
+
+@pytest.mark.parametrize("jpgquality", [None, 80])
+def test_image_heatmap_blends_rgb_and_preserves_rgba_opacity(capture_send, jpgquality):
+    image = np.zeros((4, 2, 3), dtype=np.uint8)
+    image[3] = [[0, 128, 255], [255, 64, 0]]
+    heatmap = np.array([[1.0, 1.0, 0.0], [0.0, 1.0, 1.0]])
+    opts = {"alpha": 0.5, "jpgquality": jpgquality, "compresslevel": 0}
+    with patch.dict(sys.modules, {"matplotlib": None}), patch.object(
+        Image.Image, "save", autospec=True, side_effect=Image.Image.save
+    ) as save:
+        sent = capture_send(lambda v: v.image_heatmap(image, heatmap, opts=opts))
+
+    mimetype, pixels = decode(sent)
+    assert mimetype == "data:image/png;base64"
+    assert save.call_args.kwargs["compress_level"] == 0
+    np.testing.assert_array_equal(pixels[:, :, 3], image[3])
+    np.testing.assert_array_equal(pixels[:, :, 0], heatmap * 127)
+    assert not pixels[:, :, 1:3].any()
+
+
 def test_image_heatmap_rescales_a_heatmap_outside_the_unit_range(capture_send):
     """Raw activations rarely land in [0, 1], so they are min-max scaled first."""
     with patch.dict(sys.modules, {"matplotlib": None}):
