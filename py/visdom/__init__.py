@@ -2788,6 +2788,47 @@ class Visdom(object):
         """
         return self._experiment_send({"action": "finish", "status": status}, env)
 
+    def import_experiment(
+        self,
+        env,
+        source,
+        name=None,
+        params=None,
+        metrics=None,
+        tags=None,
+        description=None,
+        status="finished",
+        created_at=None,
+        finished_at=None,
+        overwrite=False,
+    ):
+        for field, value in (("params", params), ("metrics", metrics), ("tags", tags)):
+            if value is not None and not isinstance(value, dict):
+                raise TypeError("{} must be a dict".format(field))
+        msg = {
+            "eid": env,
+            "source": source,
+            "name": name,
+            "params": {
+                k: _plain_scalar(v, "param {!r}".format(k))
+                for k, v in (params or {}).items()
+            },
+            "metrics": {
+                k: [
+                    [_plain_scalar(item, "metric {!r}".format(k)) for item in row]
+                    for row in rows
+                ]
+                for k, rows in (metrics or {}).items()
+            },
+            "tags": tags,
+            "description": description,
+            "status": status,
+            "created_at": _plain_scalar(created_at, "created_at"),
+            "finished_at": _plain_scalar(finished_at, "finished_at"),
+            "overwrite": overwrite,
+        }
+        return self._experiment_request(msg, "experiments/import")
+
     def set_tags(self, tags, env=None, append=False):
         """Replace or append key/value tags for an environment.
 

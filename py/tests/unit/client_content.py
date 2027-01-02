@@ -1726,6 +1726,16 @@ def test_log_metrics_message(offline_client):
     assert msg["step"] == 5
 
 
+def test_import_experiment_message(offline_client):
+    with echoes(offline_client):
+        msg, endpoint = offline_client.import_experiment(
+            "run-a", "csv", metrics={"loss": [(np.int64(1), np.float32(0.5), None)]}
+        )
+    assert endpoint == "experiments/import"
+    assert (msg["eid"], msg["source"]) == ("run-a", "csv")
+    assert json.loads(json.dumps(msg["metrics"])) == {"loss": [[1, 0.5, None]]}
+
+
 def test_finish_experiment_message(offline_client):
     with echoes(offline_client):
         msg, _ = offline_client.finish_experiment(status="failed")

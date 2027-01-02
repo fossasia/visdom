@@ -461,6 +461,7 @@ Track experiment metadata (hyper-parameters, metrics, tags) alongside your plots
 - [`vis.experiment`](#visexperiment)  : create or update experiment metadata for an env
 - [`vis.log_metrics`](#vislog_metrics)  : append metric observations to an env's experiment
 - [`vis.finish_experiment`](#visfinish_experiment)  : mark an experiment terminal (finished/failed)
+- [`vis.import_experiment`](#visimport_experiment)  : store a finished run from another tool in one request
 - [`vis.search_experiments`](#vissearch_experiments)  : search experiments across envs with a query
 - [`vis.compare_experiments`](#viscompare_experiments)  : diff experiments field by field
 - [`vis.suggest_experiment`](#vissuggest_experiment)  : suggest parameters for the next run (reserved)
@@ -2018,6 +2019,29 @@ This function marks an env's experiment terminal so its recorded data is frozen.
 Arguments:
 - `status`: Terminal status, either `finished` (default) or `failed`.
 - `env`: Environment whose experiment to finish. Defaults to the client's env.
+
+#### vis.import_experiment
+
+This function stores a finished run from another tool in one request, keeping its original dates.
+
+```python
+vis.import_experiment(
+    "resnet-1",
+    "csv",
+    params={"lr": 0.01},
+    metrics={"loss": [[0, 0.9, 1700000000], [1, 0.5, 1700000060]]},
+    created_at=1700000000,
+)
+```
+
+Arguments:
+- `env`: Environment to store the run in.
+- `source`: Name of the tool the run came from.
+- `name`, `params`, `tags`, `description`: As in `vis.experiment`. Tag values must be strings.
+- `metrics`: Dict of `{name: [[step, value, timestamp], ...]}`, oldest first. `step` and `timestamp` may be `None`; a missing timestamp becomes `created_at`.
+- `status`: `finished` (default) or `failed`.
+- `created_at`, `finished_at`: Unix timestamps in seconds.
+- `overwrite`: Replace a run imported earlier, keeping tags added since. Defaults to `False`, which refuses with a 409. A run logged in Visdom is never replaced.
 
 #### vis.search_experiments
 
