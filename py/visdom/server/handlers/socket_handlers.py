@@ -306,19 +306,56 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 # data, and the retarget below would then reach for the file
                 # from here, on the loop. It waits for a pending metadata save,
                 # so a change that is rolled back is not cloned.
+                pending_announcements = getattr(
+                    self.server_state, "_pending_env_announcements", None
+                )
+                if pending_announcements is None:
+                    pending_announcements = set()
+                    self.server_state._pending_env_announcements = pending_announcements
                 async with metadata_write_lock(self, prev_eid):
                     source = await scalar_history.settled_env(self, prev_eid)
                     if source is None:
                         # the env being saved under a new id was deleted while
                         # it was being read; there is nothing left to copy.
                         return
+                    is_new_env = msg["eid"] not in self.state
+                    copied_source = snapshot_env(source)
                     if prev_eid != msg["eid"]:
-                        source = snapshot_env(source)
-                        scalar_history.detach(source["jsons"])
-                    self.state[msg["eid"]] = retarget_experiment(source, msg["eid"])
-                self.state[msg["eid"]]["reload"] = msg["data"]
+                        scalar_history.detach(copied_source["jsons"])
+                    new_env = retarget_experiment(copied_source, msg["eid"])
+                    new_env["reload"] = msg["data"]
+                    self.state[msg["eid"]] = new_env
+                    if is_new_env:
+                        pending_announcements.add(msg["eid"])
+                initial_snapshot = snapshot_env(new_env)
+                prev_self_eid = self.eid
                 self.eid = msg["eid"]
-                await save_env_off_loop(self, self.eid)
+                saved = False
+                try:
+                    res = await save_env_off_loop(self, self.eid)
+                    saved = True if self.env_path is None else bool(res)
+                except OSError as e:
+                    logging.error(f"failed to save environment {self.eid}: {e}")
+                    saved = False
+                if saved:
+                    if msg["eid"] in pending_announcements and msg["eid"] in self.state:
+                        pending_announcements.discard(msg["eid"])
+                        # The browser that forked adds the env to its own list;
+                        # every other one only learns of it from this. Sent once
+                        # the copy is saved, in the order /fork_env uses.
+                        broadcast_envs(self)
+                elif (
+                    is_new_env
+                    and self.state.get(msg["eid"]) is new_env
+                    and new_env == initial_snapshot
+                ):
+                    # Undo the failed new entry only if nothing else replaced or
+                    # mutated it, so retrying the same fork still announces once
+                    # it saves without dropping an overlapping write.
+                    self.state.pop(msg["eid"], None)
+                    pending_announcements.discard(msg["eid"])
+                    if self.eid == msg["eid"]:
+                        self.eid = prev_self_eid
 
         elif cmd == "save_all":
             fire_and_forget_save_all(self)
@@ -330,6 +367,11 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                     return
                 logging.info(f"closing environment {eid}")
                 self.state.pop(eid, None)
+                pending_announcements = getattr(
+                    self.server_state, "_pending_env_announcements", None
+                )
+                if pending_announcements is not None:
+                    pending_announcements.discard(eid)
                 removal = delete_env_off_loop(self, eid)
                 broadcast_envs(self)
                 # subscribers hear about the shorter env list at once, but the
