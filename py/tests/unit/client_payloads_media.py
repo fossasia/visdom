@@ -1133,6 +1133,11 @@ def test_image_heatmap_does_not_mutate_the_callers_opts(capture_send):
         ),
         (
             (np.zeros((2, 2), dtype=np.uint8), np.ones((2, 2))),
+            {"opts": {"colormap": 1}},
+            "colormap must be a string",
+        ),
+        (
+            (np.zeros((2, 2), dtype=np.uint8), np.ones((2, 2))),
             {"opts": {"colormap": []}},
             "colormap must be a string",
         ),
@@ -1151,6 +1156,14 @@ def test_image_heatmap_does_not_mutate_the_callers_opts(capture_send):
         ),
         (
             (np.array([[1 + 2j, 0], [0, 1]]), np.ones((2, 2))),
+            {},
+            "img must contain real numeric values",
+        ),
+        (
+            (
+                np.array([[1 + 0j, 0], [0, 1]], dtype=object),
+                np.ones((2, 2)),
+            ),
             {},
             "img must contain real numeric values",
         ),

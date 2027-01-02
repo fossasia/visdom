@@ -255,6 +255,17 @@ def _is_finite_real(value):
         return True
 
 
+def _has_complex_values(arr):
+    """Return whether ``arr`` holds complex scalars, including object arrays."""
+    if not arr.size:
+        return False
+    if np.iscomplexobj(arr):
+        return True
+    return arr.dtype == object and any(
+        isinstance(val, (complex, np.complexfloating)) for val in arr.flat
+    )
+
+
 def _audio_sample_rate(rate, channels):
     """``rate`` as an int that fits the WAV header of 16-bit audio.
 
@@ -3979,8 +3990,6 @@ class Visdom(object):
         - `opts.normalize`: min-max scale the base image (`boolean`; default = `False`)
         """
         opts = {} if opts is None else dict(opts)
-        _title2str(opts)
-        _assert_opts(opts)
 
         raw_alpha = opts.get("alpha", 0.5)
         if not (_is_finite_real(raw_alpha) and 0.0 <= raw_alpha <= 1.0):
@@ -3993,8 +4002,11 @@ class Visdom(object):
         elif not isstr(colormap):
             raise ValueError("colormap must be a string; got {!r}".format(colormap))
 
+        _title2str(opts)
+        _assert_opts(opts)
+
         img = np.asarray(img)
-        if np.iscomplexobj(img):
+        if _has_complex_values(img):
             raise ValueError("img must contain real numeric values")
         if not np.issubdtype(img.dtype, np.floating) and img.dtype != np.uint8:
             img = img.astype(np.float64)
@@ -4061,16 +4073,7 @@ class Visdom(object):
         unmasked_hm = (
             raw_heatmap[~heatmap_mask] if heatmap_mask is not None else raw_heatmap
         )
-        if unmasked_hm.size and (
-            np.iscomplexobj(unmasked_hm)
-            or (
-                unmasked_hm.dtype == object
-                and any(
-                    isinstance(val, (complex, np.complexfloating))
-                    for val in unmasked_hm.flat
-                )
-            )
-        ):
+        if _has_complex_values(unmasked_hm):
             raise ValueError("heatmap must contain real numeric values")
         target_dtype = (
             raw_heatmap.dtype
