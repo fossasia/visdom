@@ -706,6 +706,14 @@ class TestUnsupportedUpdate(PlotUpdateTestCase):
             loaded = json.loads(read_resp.body)
             self.assertEqual(loaded["content"]["data"][0]["x"], [1, 2, 3])
 
+        self.assertTrue(self.win_exists(42, eid="main"))
+        self.assertTrue(self.win_exists("42", eid="main"))
+
+        close_resp = self.close_window(42, eid="main")
+        self.assertEqual(close_resp.code, 200)
+        self.assertFalse(self.win_exists(42, eid="main"))
+        self.assertNotIn("42", self.panes("main"))
+
 
 if __name__ == "__main__":
     unittest.main()

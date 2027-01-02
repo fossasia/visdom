@@ -1184,7 +1184,7 @@ class UpdateHandler(BaseHandler):
 
     @staticmethod
     def validate_request(args):
-        _validated_win(args, required=True)
+        win = _validated_win(args, required=True)
         if "data" not in args and args.get("append"):
             raise tornado.web.HTTPError(400, reason="missing required field: data")
         if "data" not in args and "layout" not in args and "opts" not in args:
@@ -1215,14 +1215,11 @@ class UpdateHandler(BaseHandler):
             raise tornado.web.HTTPError(400, reason="layout_create must be an object")
         if not isinstance(args.get("opts_create", {}), dict):
             raise tornado.web.HTTPError(400, reason="opts_create must be an object")
+        return win
 
     @staticmethod
     def wrap_func(handler, args):
-        UpdateHandler.validate_request(args)
-        try:
-            win = normalize_win_id(args["win"])
-        except ValueError as error:
-            raise tornado.web.HTTPError(400, reason=str(error)) from error
+        win = UpdateHandler.validate_request(args)
         if win is not None:
             args = dict(args, win=win)
         eid = _validated_eid(args)
@@ -1795,12 +1792,9 @@ def _validated_win(args, required):
         raise tornado.web.HTTPError(400, reason="missing required field: win")
     win = args.get("win")
     try:
-        hash(win)
-    except TypeError as error:
-        raise tornado.web.HTTPError(
-            400, reason="invalid required field: win"
-        ) from error
-    return win
+        return normalize_win_id(win)
+    except ValueError as error:
+        raise tornado.web.HTTPError(400, reason=str(error)) from error
 
 
 class SaveHandler(BaseHandler):
@@ -1832,10 +1826,7 @@ class DataHandler(BaseHandler):
     @staticmethod
     def wrap_func(handler, args):
         eid = extract_eid(args)
-        try:
-            win = normalize_win_id(_validated_win(args, required=True))
-        except ValueError as error:
-            raise tornado.web.HTTPError(400, reason=str(error)) from error
+        win = _validated_win(args, required=True)
 
         if "data" in args:
             # Load data from client. This is the one write behind an endpoint
