@@ -19,6 +19,10 @@ React 17, Plotly.js (v2.11.1 CDN), ReactGridLayout, D3, Three.js, MathJax, Webpa
 - Production: `npm run build` (minified)
 - Development: `npm run dev` (watch mode, source maps)
 - Output: `py/visdom/static/js/main.js` — never edit manually
+- `js/panes/utils/vectorPdf.js` is loaded with `import()` and built into
+  `py/visdom/static/js/vectorPdf.js`. CI commits and shares build output by name,
+  so a new `import()` chunk must also be added to `update-js-build-files.yml` and
+  `process-changes.yml`
 
 ## Lint & Format
 

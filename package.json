@@ -37,6 +37,7 @@
     "lint:fix": "eslint --fix --ext .js,.jsx js/"
   },
   "dependencies": {
+    "@expo-google-fonts/open-sans": "^0.4.2",
     "assert": "^2.1.0",
     "browserify-zlib": "^0.2.0",
     "buffer": "^6.0.3",
@@ -51,6 +52,7 @@
     "fast-json-patch": "^3.2.1",
     "https-browserify": "^1.0.0",
     "jquery": "^4.1.0",
+    "jspdf": "^4.2.1",
     "lucide-react": "^1.96.0",
     "ml-savitzky-golay-generalized": "^5.1.0",
     "rc-slider": "^11.1.9",
@@ -64,6 +66,7 @@
     "stream-browserify": "^3.0.0",
     "stream-http": "^3.2.0",
     "style-loader": "^4.0.0",
+    "svg2pdf.js": "^2.10.0",
     "three": "^0.184.0",
     "url": "^0.11.4",
     "util": "^0.12.5",

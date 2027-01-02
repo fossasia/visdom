@@ -31,7 +31,11 @@ import {
 } from './utils/Embeddpimetadata';
 import { copyLatexToClipboard } from './utils/LatexExport';
 import { typesetMathJax } from './utils/mathjaxHelpers';
-import { downloadImageAsPdf } from './utils/pdfExport';
+import {
+  copyPlot,
+  downloadImageAsPdf,
+  downloadPdfBlob,
+} from './utils/pdfExport';
 const { sgg } = require('ml-savitzky-golay-generalized');
 
 const smoothingCopy = (trace) => {
@@ -323,15 +327,19 @@ var PlotPane = (props) => {
 
   const handleExport = (format, dpi) => {
     if (format === 'pdf') {
-      Plotly.toImage(plotlyRef.current, {
-        format: 'jpeg',
-        scale: dpiToScale(PDF_CAPTURE_DPI),
-      })
-        .then((dataUrl) => {
-          downloadImageAsPdf(
-            dataUrl,
-            `${contentID || 'plot'}.pdf`,
-            PDF_CAPTURE_DPI
+      const plot = copyPlot(plotlyRef.current, dpiToScale(PDF_CAPTURE_DPI));
+      const filename = `${contentID || 'plot'}.pdf`;
+      import(/* webpackChunkName: "vectorPdf" */ './utils/vectorPdf')
+        .then(({ plotToPdfBlob }) => plotToPdfBlob(plot))
+        .then((blob) => downloadPdfBlob(blob, filename))
+        .catch((err) => {
+          // eslint-disable-next-line no-console
+          console.warn('Vector PDF failed, exporting an image instead:', err);
+          return Plotly.toImage(plot, {
+            format: 'jpeg',
+            scale: dpiToScale(PDF_CAPTURE_DPI),
+          }).then((dataUrl) =>
+            downloadImageAsPdf(dataUrl, filename, PDF_CAPTURE_DPI)
           );
         })
         .catch((err) => {

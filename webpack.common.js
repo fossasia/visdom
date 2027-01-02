@@ -13,10 +13,18 @@ var path = require('path');
 module.exports = {
   entry: ['./js/main.js'],
   output: {
-    path: path.join(__dirname, './'),
-    filename: 'py/visdom/static/js/main.js',
+    path: path.join(__dirname, 'py/visdom/static/js'),
+    filename: 'main.js',
+    // the query keeps a cached chunk from outliving the build it belongs to
+    chunkFilename: '[name].js?v=[contenthash]',
   },
   resolve: {
+    alias: {
+      // optional jsPDF features that Visdom does not use
+      canvg: false,
+      dompurify: false,
+      html2canvas: false,
+    },
     fallback: {
       net: false,
       dns: false,
@@ -28,8 +36,16 @@ module.exports = {
       fetch: require.resolve('whatwg-fetch'),
     },
   },
+  // one file per import(), because CI commits the build output by name
+  optimization: {
+    splitChunks: false,
+  },
   module: {
     rules: [
+      {
+        test: /[\\/]node_modules[\\/]jspdf[\\/]/,
+        parser: { dynamicImportMode: 'eager' },
+      },
       {
         test: /\.js$/,
         exclude: /(node_modules|bower_components)/,
@@ -46,6 +62,11 @@ module.exports = {
         resolve: {
           fullySpecified: false,
         },
+      },
+      {
+        test: /\.ttf$/,
+        type: 'asset/inline',
+        generator: { dataUrl: { encoding: 'base64', mimetype: 'font/ttf' } },
       },
       {
         test: /\.css$/,
