@@ -113,6 +113,20 @@ class TestToFloat(unittest.TestCase):
     def test_multi_element_sequence_is_none(self):
         self.assertIsNone(VisdomLightningLogger._to_float([1, 2]))
 
+    def test_runtime_error_from_dunder_float_is_none(self):
+        class _NonScalar:
+            def __float__(self):
+                raise RuntimeError("cannot convert to scalar")
+
+        self.assertIsNone(VisdomLightningLogger._to_float(_NonScalar()))
+
+    @unittest.skipUnless(find_spec("torch"), "torch is not installed")
+    def test_non_scalar_torch_tensors_are_none(self):
+        import torch
+
+        self.assertIsNone(VisdomLightningLogger._to_float(torch.tensor([1.0, 2.0])))
+        self.assertIsNone(VisdomLightningLogger._to_float(torch.tensor([])))
+
 
 class TestLogMetrics(unittest.TestCase):
     def setUp(self):
@@ -186,6 +200,30 @@ class TestLogMetrics(unittest.TestCase):
             self.logger.log_metrics({"bad": None, "good": 1.0})
         self.assertIn("good", self.logger._wins)
         self.assertNotIn("bad", self.logger._wins)
+
+    @unittest.skipUnless(find_spec("torch"), "torch is not installed")
+    def test_non_scalar_torch_tensors_warn_and_do_not_block_scalars(self):
+        import torch
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            self.logger.log_metrics(
+                {
+                    "vec": torch.tensor([1.0, 2.0]),
+                    "empty": torch.tensor([]),
+                    "loss": torch.tensor(0.5),
+                },
+                step=0,
+            )
+
+        messages = [str(w.message) for w in caught]
+        self.assertTrue(any("vec" in m for m in messages))
+        self.assertTrue(any("empty" in m for m in messages))
+        self.viz.line.assert_called_once()
+        self.assertEqual(self.viz.line.call_args.kwargs["Y"], [0.5])
+        self.assertIn("loss", self.logger._wins)
+        self.assertNotIn("vec", self.logger._wins)
+        self.assertNotIn("empty", self.logger._wins)
 
     def test_plot_failure_warns_instead_of_raising(self):
         self.viz.line.side_effect = RuntimeError("boom")

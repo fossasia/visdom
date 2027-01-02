@@ -112,7 +112,7 @@ class VisdomLightningLogger(Logger):
         not numeric (a string, None, a multi-element array, ...)."""
         try:
             return float(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RuntimeError):
             return None
 
     def _plot(self, key, x, value):
