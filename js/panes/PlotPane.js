@@ -208,6 +208,42 @@ const TRACES_3D = [
   'surface',
   'volume',
 ];
+const NON_CARTESIAN_TYPES = new Set([
+  ...TRACES_3D,
+  'pie',
+  'funnelarea',
+  'sankey',
+  'sunburst',
+  'treemap',
+  'icicle',
+  'table',
+  'parcoords',
+  'parcats',
+  'splom',
+  'polar',
+  'scatterpolar',
+  'scatterpolargl',
+  'barpolar',
+  'geo',
+  'scattergeo',
+  'choropleth',
+  'mapbox',
+  'scattermapbox',
+  'choroplethmapbox',
+  'densitymapbox',
+  'map',
+  'scattermap',
+  'choroplethmap',
+  'densitymap',
+  'ternary',
+  'scatterternary',
+  'carpet',
+  'contourcarpet',
+  'scattercarpet',
+  'indicator',
+  'smith',
+  'scattersmith',
+]);
 
 // On a scroll Plotly writes the camera from before it to the layout, so take
 // the camera from the scene itself. One set by the script is left alone.
@@ -246,6 +282,8 @@ var PlotPane = (props) => {
   const userCameras = useRef({});
   const userDragmode = useRef(undefined);
   const unansweredSaves = useRef([]);
+  const plotEditSeqRef = useRef(0);
+  const processedPlotResetEventsRef = useRef(new WeakSet());
   const seenLayouts = useRef(new WeakSet());
   const redrawn = useRef(Promise.resolve(true));
   const pendingOperations = useRef(new Set());
@@ -272,14 +310,15 @@ var PlotPane = (props) => {
 
   const frame = isHistory ? actualSelected : undefined;
 
-  // Save an edit, and remember it until the server answers, together with the
-  // unanswered edits before it.
+  // Save an edit, keeping only its own serialized patch keys so refusing an
+  // earlier save never poisons surviving edits.
   const saveLayout = (patch) => {
     const saves = unansweredSaves.current;
-    const edited = { ...saves.findLast((s) => s.frame === frame)?.edited };
-    for (const key in patch) edited[key] = JSON.stringify(patch[key]);
-    saves.push({ frame, edited });
-    sendPlotLayoutUpdate(props.envID, props.id, patch, frame);
+    const seq = ++plotEditSeqRef.current;
+    const serializedPatch = {};
+    for (const key in patch) serializedPatch[key] = JSON.stringify(patch[key]);
+    saves.push({ frame, seq, patch: serializedPatch });
+    sendPlotLayoutUpdate(props.envID, props.id, patch, frame, seq);
   };
 
   const annotations = useAnnotations({
@@ -449,8 +488,22 @@ var PlotPane = (props) => {
   }, []);
   useEffect(() => {
     if (!props._plotResetKey) return;
-    unansweredSaves.current = [];
-  }, [props._plotResetKey]);
+    if (Array.isArray(props._plotResetEvents)) {
+      for (const ev of props._plotResetEvents) {
+        if (processedPlotResetEventsRef.current.has(ev)) continue;
+        processedPlotResetEventsRef.current.add(ev);
+        if (ev.seq != null) {
+          unansweredSaves.current = unansweredSaves.current.filter(
+            (save) => save.seq !== ev.seq
+          );
+        } else {
+          unansweredSaves.current = [];
+        }
+      }
+    } else {
+      unansweredSaves.current = [];
+    }
+  }, [props._plotResetKey, props._plotResetEvents]);
 
   useEffect(() => {
     // The server answers every save with the layout it stored. Drop answered
@@ -467,11 +520,18 @@ var PlotPane = (props) => {
       seenLayouts.current.add(layout);
       const isOfFrame = (save) => save.frame === frame;
       const saves = unansweredSaves.current.filter(isOfFrame);
-      const answered = saves.findLastIndex(({ edited }) =>
-        Object.entries(edited).every(
-          ([key, value]) => JSON.stringify(layout[key]) === value
-        )
-      );
+      const folded = {};
+      let answered = -1;
+      for (let i = 0; i < saves.length; i++) {
+        Object.assign(folded, saves[i].patch);
+        if (
+          Object.entries(folded).every(
+            ([key, value]) => JSON.stringify(layout[key]) === value
+          )
+        ) {
+          answered = i;
+        }
+      }
       const newer = answered === -1 ? [] : saves.slice(answered + 1);
       unansweredSaves.current = unansweredSaves.current
         .filter((save) => !isOfFrame(save))
@@ -535,6 +595,7 @@ var PlotPane = (props) => {
     content,
     props.version,
     props._plotResetKey,
+    props._plotResetEvents,
     actualSelected,
     smoothWidgetActive,
     smoothvalue,
@@ -690,41 +751,40 @@ var PlotPane = (props) => {
       layout.margin.b = Math.max(layout.margin.b || 60, 100);
     }
 
-    // Keep axis containers shared on content.layout for Cartesian plots so
-    // Plotly zoom updates remain visible to subsequent redraws and
-    // mergeAxisZoom, while shapes and annotations stay isolated for rollback.
-    const isCartesian = !content.data?.some(
-      (d) =>
-        d?.type === 'surface' ||
-        d?.type === 'scatter3d' ||
-        d?.type === 'mesh3d' ||
-        d?.type === 'pie' ||
-        d?.type === 'sankey' ||
-        d?.type === 'sunburst' ||
-        d?.type === 'table' ||
-        d?.type === 'parcoords' ||
-        d?.type === 'splom'
+    // Keep axis containers shared on content.layout for Cartesian plots
+    // (including secondary axes like xaxis2/yaxis2) so Plotly zoom updates
+    // remain visible to subsequent redraws and mergeAxisZoom, while shapes
+    // and annotations stay deep-copied and isolated for rollback.
+    const isCartesian = !content.data?.some((d) =>
+      NON_CARTESIAN_TYPES.has(d?.type)
     );
     if (isCartesian) {
       layout.xaxis = layout.xaxis || {};
       layout.yaxis = layout.yaxis || {};
+      const extraAxes = (content.data || [])
+        .flatMap((trace) => [trace?.xaxis, trace?.yaxis])
+        .filter((axisID) => /^[xy]\d+$/.test(axisID));
+      for (const axisID of new Set(extraAxes)) {
+        const axis = axisID[0] + 'axis' + axisID.slice(1);
+        layout[axis] = layout[axis] || {};
+      }
     }
-    const pendingEdited = unansweredSaves.current.findLast(
-      (s) => s.frame === frame
-    )?.edited;
+    const pendingEdited = unansweredSaves.current
+      .filter((s) => s.frame === frame)
+      .reduce((acc, s) => Object.assign(acc, s.patch), {});
     const layoutForPlotly = {
       ...layout,
       shapes:
-        pendingEdited?.shapes !== undefined
+        pendingEdited.shapes !== undefined
           ? JSON.parse(pendingEdited.shapes)
           : layout.shapes
-            ? layout.shapes.map((s) => ({ ...s }))
+            ? JSON.parse(JSON.stringify(layout.shapes))
             : undefined,
       annotations:
-        pendingEdited?.annotations !== undefined
+        pendingEdited.annotations !== undefined
           ? JSON.parse(pendingEdited.annotations)
           : layout.annotations
-            ? layout.annotations.map((a) => ({ ...a }))
+            ? JSON.parse(JSON.stringify(layout.annotations))
             : undefined,
     };
 
@@ -865,6 +925,7 @@ PlotPane = React.memo(PlotPane, (props, nextProps) => {
   else if (props.comment !== nextProps.comment) return false;
   else if (props.isFocused !== nextProps.isFocused) return false;
   else if (props._plotResetKey !== nextProps._plotResetKey) return false;
+  else if (props._plotResetEvents !== nextProps._plotResetEvents) return false;
   else if (props._commentResetKey !== nextProps._commentResetKey) return false;
   return true;
 });

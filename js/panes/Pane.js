@@ -39,6 +39,7 @@ var Pane = forwardRef((props, ref) => {
   const [commentOpen, setCommentOpen] = useState(false);
   const [commentText, setCommentText] = useState(props.comment || '');
   const commentSaveTimeout = useRef(null);
+  const commentTextareaRef = useRef(null);
   const isEditingComment = useRef(false);
   const latestCommentTextRef = useRef(commentText);
   const commentEditSeqRef = useRef(0);
@@ -59,7 +60,8 @@ var Pane = forwardRef((props, ref) => {
     if (isStaleRefusal) return;
     clearTimeout(commentSaveTimeout.current);
     commentSaveTimeout.current = null;
-    isEditingComment.current = false;
+    isEditingComment.current =
+      document.activeElement === commentTextareaRef.current;
     setCommentText(props.comment || '');
     latestCommentTextRef.current = props.comment || '';
   }, [props._commentResetKey]);
@@ -239,6 +241,7 @@ var Pane = forwardRef((props, ref) => {
         {commentEnabled && commentOpen && (
           <div className="comment-panel">
             <textarea
+              ref={commentTextareaRef}
               className="comment-textarea"
               placeholder="Add a note for this pane..."
               value={commentText}

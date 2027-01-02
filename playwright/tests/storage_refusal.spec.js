@@ -2476,4 +2476,135 @@ test.describe('Storage refusal UI rollback', () => {
     await expect(page.locator('#viewDropdown')).toContainText('current');
     expect(refused).toHaveLength(1);
   });
+
+  test('keeps comment draft protected while textarea stays focused', async ({
+    page,
+    request,
+  }, testInfo) => {
+    const eid = 'refusal-comment-focus-' + Date.now();
+    const res = await request.post('/events', {
+      data: {
+        eid,
+        win: 'txt',
+        opts: { comment: 'orig' },
+        data: [{ type: 'text', content: 'focus test' }],
+      },
+    });
+    expect(res.ok()).toBeTruthy();
+
+    const refused = await interceptStorageRefusal(
+      page,
+      testInfo,
+      (msg) => msg.cmd === 'update_comment'
+    );
+
+    await page.goto('/env/' + eid);
+    const pane = page.locator('.layout .window').first();
+    await pane.locator('button[title="comment"]').click();
+    const textarea = pane.locator('textarea.comment-textarea');
+    await expect(textarea).toHaveValue('orig');
+
+    // Keep focus in textarea so debounced save fires and is refused in place.
+    await textarea.focus();
+    await textarea.fill('unsaved draft');
+    await expect(page.getByText('out of storage').first()).toBeVisible();
+    await expect(textarea).toHaveValue('orig');
+    await expect(textarea).toBeFocused();
+    expect(refused).toHaveLength(1);
+
+    // Continue typing without refocusing; an external comment update must not
+    // clobber the active draft.
+    await textarea.fill('second focused draft');
+    const upd = await request.post('/events', {
+      data: {
+        eid,
+        win: 'txt',
+        opts: { comment: 'external' },
+        data: [{ type: 'text', content: 'updated' }],
+      },
+    });
+    expect(upd.ok()).toBeTruthy();
+    await expect(pane).toContainText('updated');
+    await expect(textarea).toHaveValue('second focused draft');
+  });
+
+  test('preserves dual-axis zoom and keeps polar layout clean', async ({
+    page,
+    request,
+  }) => {
+    const eid = 'refusal-dual-axis-' + Date.now();
+    const res = await request.post('/events', {
+      data: {
+        eid,
+        win: 'dual',
+        layout: { title: 'Dual' },
+        data: [
+          { type: 'scatter', x: [1, 2, 3], y: [1, 2, 3], name: 'a' },
+          {
+            type: 'scatter',
+            x: [1, 2, 3],
+            y: [10, 20, 30],
+            yaxis: 'y2',
+            name: 'b',
+          },
+        ],
+      },
+    });
+    expect(res.ok()).toBeTruthy();
+    const polarRes = await request.post('/events', {
+      data: {
+        eid,
+        win: 'pol',
+        layout: { title: 'Polar' },
+        data: [{ type: 'scatterpolar', r: [1, 2], theta: [0, 90] }],
+      },
+    });
+    expect(polarRes.ok()).toBeTruthy();
+
+    await page.goto('/env/' + eid);
+    const plots = page.locator('.js-plotly-plot');
+    await expect(plots).toHaveCount(2);
+
+    const dualPlot = page
+      .locator('.layout .window', { hasText: 'Dual' })
+      .locator('.js-plotly-plot');
+    const polarPlot = page
+      .locator('.layout .window', { hasText: 'Polar' })
+      .locator('.js-plotly-plot');
+    await expect
+      .poll(() =>
+        dualPlot.evaluate((el) => Boolean(el.layout && el.layout.yaxis2))
+      )
+      .toBe(true);
+
+    // Zoom y2 via real Plotly.relayout, then trigger a redraw via /update.
+    await dualPlot.evaluate((el) =>
+      window.Plotly.relayout(el, {
+        'yaxis2.autorange': false,
+        'yaxis2.range': [12, 22],
+      })
+    );
+    const upd = await request.post('/update', {
+      data: {
+        eid,
+        win: 'dual',
+        append: true,
+        data: [
+          { type: 'scatter', x: [4], y: [4], name: 'a' },
+          { type: 'scatter', x: [4], y: [40], yaxis: 'y2', name: 'b' },
+        ],
+      },
+    });
+    expect(upd.ok()).toBeTruthy();
+    await expect
+      .poll(() => dualPlot.evaluate((el) => el.data[0].x.length))
+      .toBe(4);
+    const range = await dualPlot.evaluate((el) => el.layout.yaxis2.range);
+    expect(range).toEqual([12, 22]);
+
+    const polarHasXY = await polarPlot.evaluate(
+      (el) => 'xaxis' in el.layout || 'yaxis' in el.layout
+    );
+    expect(polarHasXY).toBe(false);
+  });
 });

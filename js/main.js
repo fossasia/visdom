@@ -507,6 +507,9 @@ const App = () => {
   };
 
   const onEnvUpdate = (data) => {
+    data.forEach((env) => {
+      refusedEnvSavesRef.current.delete(env);
+    });
     setStoreMeta((prev) => {
       const layoutLists = new Map(prev.layoutLists);
       const tagsByEnv = {};
@@ -854,31 +857,34 @@ const App = () => {
         seq,
         item: last.item,
         layoutID: last.layoutID,
+        hadAcceptedResize: Boolean(last.hadAcceptedResize),
         target: targetDims,
         superseded: false,
       });
     } else {
       let inheritedLayoutID = latestRef.current.selection.layoutID;
-      if (inheritedLayoutID === DEFAULT_LAYOUT) {
-        pendingResizesRef.current.forEach((otherQueue) => {
-          otherQueue.forEach((entry) => {
-            if (
-              inheritedLayoutID === DEFAULT_LAYOUT &&
-              entry.eid === envID &&
-              !entry.superseded &&
-              entry.layoutID &&
-              entry.layoutID !== DEFAULT_LAYOUT
-            ) {
-              inheritedLayoutID = entry.layoutID;
-            }
-          });
+      let inheritedHadAcceptedResize = false;
+      pendingResizesRef.current.forEach((otherQueue) => {
+        otherQueue.forEach((entry) => {
+          if (entry.eid !== envID || entry.superseded) return;
+          if (entry.hadAcceptedResize) {
+            inheritedHadAcceptedResize = true;
+          }
+          if (
+            inheritedLayoutID === DEFAULT_LAYOUT &&
+            entry.layoutID &&
+            entry.layoutID !== DEFAULT_LAYOUT
+          ) {
+            inheritedLayoutID = entry.layoutID;
+          }
         });
-      }
+      });
       queue.push({
         eid: envID,
         seq,
         item: { ...baseline },
         layoutID: inheritedLayoutID,
+        hadAcceptedResize: inheritedHadAcceptedResize,
         target: targetDims,
         superseded: false,
       });
@@ -1719,7 +1725,12 @@ const App = () => {
               !entry.superseded &&
               entry.target &&
               entry.target.w === validServerItem.w &&
-              entry.target.h === validServerItem.h
+              entry.target.h === validServerItem.h &&
+              !(
+                entry.item &&
+                entry.item.w === entry.target.w &&
+                entry.item.h === entry.target.h
+              )
             ) {
               acceptedIdx = i;
               break;
@@ -1742,9 +1753,11 @@ const App = () => {
             pendingResizesRef.current.forEach((otherQueue) => {
               otherQueue.forEach((entry) => {
                 if (entry.eid === eid && !entry.superseded) {
-                  entry.layoutID = DEFAULT_LAYOUT;
                   if (otherQueue === queue) {
+                    entry.layoutID = DEFAULT_LAYOUT;
                     entry.item = { ...validServerItem };
+                  } else {
+                    entry.hadAcceptedResize = true;
                   }
                 }
               });
@@ -1806,7 +1819,10 @@ const App = () => {
               ? matchingPending.layoutID
               : DEFAULT_LAYOUT;
           originSavedView = originLayoutID !== DEFAULT_LAYOUT;
-          nextLayoutID = hasOtherActiveResize ? DEFAULT_LAYOUT : originLayoutID;
+          nextLayoutID =
+            hasOtherActiveResize || matchingPending.hadAcceptedResize
+              ? DEFAULT_LAYOUT
+              : originLayoutID;
         }
       }
       let source = null;
@@ -1881,6 +1897,15 @@ const App = () => {
         };
         if (cmd === 'update_comment') {
           nextPane._commentResetSeq = normalizedSeq;
+        }
+        if (cmd === 'update_plot_layout') {
+          const prevEvents = Array.isArray(pane._plotResetEvents)
+            ? pane._plotResetEvents
+            : [];
+          nextPane._plotResetEvents = [
+            ...prevEvents.slice(-31),
+            { key: nextPane[resetField], seq: normalizedSeq },
+          ];
         }
         if (cmd === 'table_edit') {
           let cellKey = null;

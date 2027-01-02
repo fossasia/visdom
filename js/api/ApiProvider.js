@@ -425,13 +425,14 @@ const ApiProvider = ({ children }) => {
     });
   };
 
-  const sendPlotLayoutUpdate = (envID, win, layoutPatch, frame) => {
+  const sendPlotLayoutUpdate = (envID, win, layoutPatch, frame, seq) => {
     sendSocketMessage({
       cmd: 'update_plot_layout',
       eid: envID,
       win: win,
       data: layoutPatch,
       frame: frame,
+      ...(seq !== undefined ? { seq } : {}),
     });
   };
 
