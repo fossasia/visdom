@@ -204,6 +204,34 @@ def test_sunburst_rejects_malformed_input(offline_client, kwargs, message):
         offline_client.sunburst(**kwargs)
 
 
+@requires_assertions
+@pytest.mark.parametrize("key", ["font_size", "size"])
+@pytest.mark.parametrize("value", [0j, 1 + 2j, np.complex128(2 + 0j), float("inf")])
+def test_sunburst_rejects_complex_or_nonfinite_font_size(offline_client, key, value):
+    with pytest.raises(AssertionError, match="font_size should be a positive number"):
+        offline_client.sunburst(
+            labels=np.array(["a"]),
+            parents=np.array([""]),
+            values=np.array([1]),
+            opts={key: value},
+        )
+
+
+@requires_assertions
+@pytest.mark.parametrize("key", ["line_width", "marker_width"])
+@pytest.mark.parametrize("value", [0j, 1 + 2j, np.complex128(2 + 0j), float("inf")])
+def test_sunburst_rejects_complex_or_nonfinite_line_width(offline_client, key, value):
+    with pytest.raises(
+        AssertionError, match="line_width should be a nonnegative number"
+    ):
+        offline_client.sunburst(
+            labels=np.array(["a"]),
+            parents=np.array([""]),
+            values=np.array([1]),
+            opts={key: value},
+        )
+
+
 # ---------------------------------------------------------------- sankey ----
 
 

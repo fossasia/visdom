@@ -991,12 +991,16 @@ def _assert_sunburst_opts(opts):
     if opts.get("font_size") is not None or opts.get("size") is not None:
         fs = opts.get("font_size")
         fs = fs if fs is not None else opts.get("size")
-        assert isnum(fs) and fs > 0, "font_size should be a positive number"
+        assert (
+            isnum(fs) and isinstance(fs, numbers.Real) and math.isfinite(fs) and fs > 0
+        ), "font_size should be a positive number"
 
     if opts.get("line_width") is not None or opts.get("marker_width") is not None:
         lw = opts.get("line_width")
         lw = lw if lw is not None else opts.get("marker_width")
-        assert isnum(lw) and lw >= 0, "line_width should be a nonnegative number"
+        assert (
+            isnum(lw) and isinstance(lw, numbers.Real) and math.isfinite(lw) and lw >= 0
+        ), "line_width should be a nonnegative number"
 
     if opts.get("font_color") is not None:
         assert isstr(opts.get("font_color")), "font_color should be a string"
