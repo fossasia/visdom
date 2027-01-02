@@ -750,6 +750,31 @@ class TestTransportLogin(tornado.testing.AsyncTestCase):
             await transport.post("http://localhost:8097/events", "{}")
 
 
+class TestTransportResend(tornado.testing.AsyncTestCase):
+    async def _attempts(self, endpoint, data):
+        """How often a post is sent when every response is lost."""
+        transport = _AsyncTransport("http://localhost", 8097)
+        transport._connected = True
+        sent = []
+
+        async def _fetch(request):
+            sent.append(request.url)
+            raise ConnectionResetError("lost")
+
+        transport._fetch = _fetch
+        with pytest.raises(requests.exceptions.ConnectionError):
+            await transport.post("http://localhost:8097" + endpoint, data)
+        return len(sent)
+
+    @gen_test
+    async def test_only_a_rule_write_is_not_sent_again(self):
+        alerts = "/experiments/alerts"
+        assert await self._attempts(alerts, '{"action": "set"}') == 1
+        assert await self._attempts("/base" + alerts, '{"action": "set"}') == 1
+        assert await self._attempts(alerts, '{"action": "get"}') == 2
+        assert await self._attempts("/events", '{"action": "set"}') == 2
+
+
 class TestAsyncVisdomProxying(tornado.testing.AsyncTestCase):
     @gen_test
     async def test_plot_methods_are_coroutines_returning_the_window_id(self):

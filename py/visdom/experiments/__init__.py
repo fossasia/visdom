@@ -7,12 +7,15 @@
 # LICENSE file in the root directory of this source tree.
 
 from visdom.experiments.alerts import (
+    ACTION_TOAST,
+    ACTION_WEBHOOK,
     Alert,
     AlertEvent,
     build_alert,
     condition_name,
     MAX_ALERTS_PER_ENV,
     parse_condition,
+    parse_webhook_url,
 )
 from visdom.experiments.compare import (
     ComparableExperiment,
@@ -62,6 +65,8 @@ from visdom.experiments.tags import (
 )
 
 __all__ = [
+    "ACTION_TOAST",
+    "ACTION_WEBHOOK",
     "Alert",
     "AlertEvent",
     "And",
@@ -96,6 +101,7 @@ __all__ = [
     "flatten_experiments",
     "parse_condition",
     "parse_query",
+    "parse_webhook_url",
     "resolve_targets",
     "retarget_experiment",
     "STATUS_FAILED",

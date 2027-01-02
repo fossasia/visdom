@@ -247,6 +247,9 @@
     padding: 7px 4px;
     gap: 5px;
   }
+  .env-task-nav svg {
+    display: none;
+  }
   .env-manager-header,
   .env-manager section {
     padding: 12px 14px;
@@ -271,4 +274,28 @@
     grid-row: 1 / span 2;
     align-self: center;
   }
+}
+
+.alerts-list {
+  list-style: none;
+  padding: 0;
+}
+
+.alerts-rule,
+.alerts-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.alerts-note,
+.alerts-error {
+  font-size: 12px;
+  color: #6b6b6b;
+}
+
+.alerts-error {
+  color: #d9534f;
 }
