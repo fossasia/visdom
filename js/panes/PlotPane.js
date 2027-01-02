@@ -20,6 +20,7 @@ const { usePrevious } = require('../util');
 import ApiContext from '../api/ApiContext';
 import { showToast } from '../toasts/toastEvents';
 import Pane from './Pane';
+import ScalarHistory from './ScalarHistory';
 import {
   draggedIndexes,
   pinDragged,
@@ -787,7 +788,23 @@ var PlotPane = (props) => {
       handleMetadataExport={handleMetadataExport}
       handleLatexExport={handleLatexExport}
       onPropertyUpdate={handlePropertyUpdate}
-      barwidgets={[smooth_widget_button]}
+      barwidgets={[
+        smooth_widget_button,
+        props.archive_history === true &&
+          props.history_id &&
+          props.eid === props.envID &&
+          !props.has_compare && (
+            <ScalarHistory
+              key={JSON.stringify([props.envID, props.id, props.history_id])}
+              eid={props.envID}
+              win={props.id}
+              historyID={props.history_id}
+              title={props.title}
+              content={content}
+              contentID={contentID}
+            />
+          ),
+      ]}
       widgets={[
         history_widget,
         caption_widget,
@@ -818,6 +835,10 @@ var PlotPane = (props) => {
 // prevent rerender unless we know we need one
 // (previously known as shouldComponentUpdate)
 PlotPane = React.memo(PlotPane, (props, nextProps) => {
+  if (props.envID !== nextProps.envID || props.id !== nextProps.id)
+    return false;
+  if (props.history_id !== nextProps.history_id) return false;
+  if (props.has_compare !== nextProps.has_compare) return false;
   if (props.contentID !== nextProps.contentID) return false;
   else if (props.h !== nextProps.h || props.w !== nextProps.w) return false;
   else if (props.comment !== nextProps.comment) return false;

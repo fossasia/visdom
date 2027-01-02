@@ -1801,6 +1801,11 @@ creating a line or scatter plot. The live plot and saved window retain the
 latest `max_points` samples. The server keeps all initial and appended
 coordinates in a separate file on disk, so disk usage grows with the run.
 
+To browse earlier points, open a single environment and choose **View plot
+history** in the plot's title bar. **Previous** and **Next** move through
+1,000 points at a time, starting with the oldest. The live plot keeps
+updating underneath. Choose **Back to live** or press Escape to return.
+
 Use one 2D trace with numeric coordinates. Missing values, NaN and infinities
 appear as gaps. Each gap keeps its position in the live plot and the archive,
 where the missing coordinate is JSON `null`. Restoring a recorded run rebuilds
@@ -1812,6 +1817,12 @@ pane preserves its archive for undo. Deleting an environment removes its archive
 Forks, uploads and `set_window_data` copy only the live points.
 The `store_history` slider for whole frames cannot be combined with this
 option.
+
+When paging directly through `/win_data`, you can include the window's
+`history_id` in the `history` object alongside `offset` and `limit`. The
+server echoes the ID in the page, or returns HTTP 409 if the archive has
+changed. Omitting the ID keeps the original response format and reads the
+current archive.
 
 ```python
 import json

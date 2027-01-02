@@ -280,28 +280,29 @@ async def read_page(handler, eid, win, options):
     ):
         raise HTTPError(400, reason="invalid history page")
     pane = _pane(handler, eid, win)
-    if (
-        not pane
-        or pane.get("archive_history") is not True
-        or not pane.get("history_id")
-        or not handler.env_path
-    ):
+    history_id = (
+        pane.get("history_id") if pane and pane.get("archive_history") is True else None
+    )
+    # A stale viewer can outlive the window or its archive.
+    if options.get("history_id", history_id) != history_id:
+        raise HTTPError(409, reason="window archive has changed")
+    if not history_id or not handler.env_path:
         raise HTTPError(400, reason="window does not have an archive")
-    # Let queued saves and appends run between chunks of a cold scan.
+    # Live appends replace the pane but keep its archive. A replot can
+    # retire the file while a storage read is in flight.
     step = 0
     points = None
-    while points is None:
-        points = await run_on_storage_executor(
-            handler,
-            _read,
-            handler.env_path,
-            eid,
-            pane["history_id"],
-            offset,
-            limit,
-            step,
-        )
-        step += 1
-    handler.write_json(
-        {"offset": offset, "points": points[:limit], "has_more": len(points) > limit}
-    )
+    # Keep the identity check in memory while a cold scan yields to other work.
+    with hold_envs(handler, [eid]):
+        while points is None:
+            points = await run_on_storage_executor(
+                handler, _read, handler.env_path, eid, history_id, offset, limit, step
+            )
+            current = _pane(handler, eid, win)
+            if not current or current.get("history_id") != history_id:
+                raise HTTPError(409, reason="window changed while reading history")
+            step += 1
+    page = {"offset": offset, "points": points[:limit], "has_more": len(points) > limit}
+    if "history_id" in options:
+        page["history_id"] = history_id
+    handler.write_json(page)

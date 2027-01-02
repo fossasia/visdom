@@ -164,6 +164,75 @@ class TestScalarHistory(VisdomHTTPTestCase):
         for axis in ("x", "y"):
             assert live[axis] == [p[axis] for p in points[-2:]]
 
+    def test_page_can_require_the_archive_shown_by_the_viewer(self):
+        self.archive(plot_data())
+        history = {"history_id": self.get_win_data("loss")["history_id"]}
+        request = {"eid": "main", "win": "loss", "history": history}
+        response = self.post_json("/win_data", request)
+        assert response.code == 200
+        assert json.loads(response.body) == {**self.page(), **history}
+
+        self.archive(plot_data(x=[8], y=[2]))
+        with patch.object(scalar_history, "_read") as read:
+            response = self.post_json("/win_data", request)
+            assert response.code == 409
+            read.assert_not_called()
+        # Existing clients can still request the current archive by window.
+        assert [p["x"] for p in self.page()["points"]] == [8]
+
+    def test_page_detects_a_closed_or_no_longer_archived_window(self):
+        for action in ("close", "replace"):
+            with self.subTest(action=action):
+                self.archive(plot_data())
+                history = {"history_id": self.get_win_data("loss")["history_id"]}
+                if action == "close":
+                    assert self.close_window("loss").code == 200
+                else:
+                    assert self.create_window([plot_data()], win="loss") == "loss"
+
+                request = {"eid": "main", "win": "loss", "history": history}
+                with patch.object(scalar_history, "_read") as read:
+                    assert self.post_json("/win_data", request).code == 409
+                    request["history"] = {}
+                    assert self.post_json("/win_data", request).code == 400
+                    read.assert_not_called()
+
+    def test_page_rejects_replot_but_allows_append_during_read(self):
+        self.archive(plot_data())
+        submit = scalar_history.run_on_storage_executor
+
+        async def change_during_read(*args):
+            points = await submit(*args)
+            if args[1] is scalar_history._read:
+                await self.http_client.fetch(
+                    self.get_url(endpoint), method="POST", body=json.dumps(change)
+                )
+            return points
+
+        change = window_args(win="loss", data=[plot_data(x=[4], y=[7])])
+        endpoint = "/update"
+        change["append"] = True
+        with patch.object(
+            scalar_history, "run_on_storage_executor", change_during_read
+        ):
+            assert [p["x"] for p in self.page()["points"]] == [1, 2, 3]
+        assert [p["x"] for p in self.page()["points"]] == [1, 2, 3, 4]
+
+        endpoint = "/events"
+        change = window_args(
+            win="loss",
+            data=[plot_data(x=[8], y=[2])],
+            opts={"max_points": 2, "archive_history": True},
+        )
+        with patch.object(
+            scalar_history, "run_on_storage_executor", change_during_read
+        ):
+            response = self.post_json(
+                "/win_data", {"eid": "main", "win": "loss", "history": {}}
+            )
+        assert response.code == 409
+        assert [p["x"] for p in self.page()["points"]] == [8]
+
     def test_cold_page_allows_a_save_between_chunks_and_reuses_offsets(self):
         xs = list(range(9000))
         self.archive(plot_data(x=xs, y=xs))
