@@ -35,6 +35,10 @@ jobs:
           python -m pip install -r test-requirements.txt
       - name: Run unit tests
         run: pytest -m unit
+      - name: Test optional MCP command over stdio
+        run: |
+          python -m pip install -e '.[mcp]'
+          python -m pytest py/tests/integration/mcp_stdio.py
 
   pytest:
     name: "pytest (Python ${{ matrix.python-version }}, shard ${{ matrix.group }}/3)"
