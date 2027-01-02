@@ -3946,17 +3946,7 @@ class Visdom(object):
         `image` function.
         """
         assert win is not None, "Must specify a window"
-        assert isinstance(selected, int), "selected must be an integer"
-
-        data = [{"type": "image_update_selected", "selected": selected}]
-        return self._send(
-            {
-                "data": data,
-                "win": win,
-                "eid": env,
-            },
-            endpoint="update",
-        )
+        return self.update_image_slider(win, selected, env=env)
 
     @pytorch_wrap
     def image_heatmap(self, img, heatmap, win=None, env=None, opts=None):

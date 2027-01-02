@@ -507,3 +507,32 @@ class TestAsyncStubInternals:
                 # An int where a float is annotated is fine -- PEP 484 promotes
                 # it -- but a float under 'int' is the mismatch that matters.
                 assert isinstance(value, (int, float)), name
+
+
+IMAGE_SELECT_CALLS = """\
+import numpy as np
+
+from visdom import Visdom
+from visdom.async_client import AsyncVisdom
+
+
+def sync_call(vis: Visdom) -> None:
+    vis.image_select("w", np.int64(1))
+
+
+async def async_call(vis: AsyncVisdom) -> None:
+    await vis.image_select("w", np.int64(1))
+"""
+
+
+@pytest.mark.slow
+def test_image_select_type_checks_with_numpy_integers(tmp_path, monkeypatch):
+    mypy_api = pytest.importorskip("mypy.api")
+    monkeypatch.setenv("MYPYPATH", os.path.dirname(STUB_DIR))
+    calls = tmp_path / "calls.py"
+    calls.write_text(IMAGE_SELECT_CALLS)
+    cache = str(tmp_path / "cache")
+    out, err, status = mypy_api.run(
+        ["--follow-imports=silent", "--cache-dir", cache, str(calls)]
+    )
+    assert status == 0, out + err

@@ -1,6 +1,7 @@
 pytest>=9.2.0
 pytest-cov
 pytest-split
+mypy
 matplotlib
 plotly>=7.3.0
 numpy<2.6  # TensorFlow 2.22 fails to import with NumPy 2.6
