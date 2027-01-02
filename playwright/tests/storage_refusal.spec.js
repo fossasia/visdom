@@ -183,6 +183,21 @@ async function interceptStorageRefusal(
   return refused;
 }
 
+async function waitForStableBox(page, locator) {
+  await expect
+    .poll(async () => {
+      const a = await locator.boundingBox();
+      await page.waitForTimeout(250);
+      const b = await locator.boundingBox();
+      return Boolean(
+        a &&
+          b &&
+          ['x', 'y', 'width', 'height'].every((k) => Math.abs(a[k] - b[k]) < 1)
+      );
+    })
+    .toBe(true);
+}
+
 test.describe('Storage refusal UI rollback', () => {
   test('reverts table cell and header edits when refused', async ({
     page,
@@ -1965,22 +1980,7 @@ test.describe('Storage refusal UI rollback', () => {
 
     // Second resize of the same pane succeeds while resize #1 is still pending.
     refuseEnabled = false;
-    let prevBox = await gridItem.boundingBox();
-    await expect
-      .poll(
-        async () => {
-          const nextBox = await gridItem.boundingBox();
-          const settled =
-            nextBox &&
-            prevBox &&
-            Math.abs(nextBox.width - prevBox.width) < 1 &&
-            Math.abs(nextBox.height - prevBox.height) < 1;
-          prevBox = nextBox;
-          return Boolean(settled);
-        },
-        { intervals: [200, 200, 200, 400] }
-      )
-      .toBe(true);
+    await waitForStableBox(page, gridItem);
     const h2 = await gridItem.locator('.react-resizable-handle').boundingBox();
     await page.mouse.move(h2.x + h2.width / 2, h2.y + h2.height / 2);
     await page.mouse.down();
@@ -1989,22 +1989,7 @@ test.describe('Storage refusal UI rollback', () => {
     await expect
       .poll(async () => (await gridItem.boundingBox()).width)
       .toBeGreaterThan(initialBox.width + 120);
-    let prevAcc = await gridItem.boundingBox();
-    await expect
-      .poll(
-        async () => {
-          const nextAcc = await gridItem.boundingBox();
-          const settled =
-            nextAcc &&
-            prevAcc &&
-            Math.abs(nextAcc.width - prevAcc.width) < 1 &&
-            Math.abs(nextAcc.height - prevAcc.height) < 1;
-          prevAcc = nextAcc;
-          return Boolean(settled);
-        },
-        { intervals: [200, 200, 200, 400] }
-      )
-      .toBe(true);
+    await waitForStableBox(page, gridItem);
     const acceptedBox = await gridItem.boundingBox();
     let acceptedW = 0;
     await expect
@@ -2123,22 +2108,7 @@ test.describe('Storage refusal UI rollback', () => {
     await expect
       .poll(async () => (await paneA.boundingBox()).width)
       .toBeGreaterThan(baseA.width + 40);
-    let prevA = await paneA.boundingBox();
-    await expect
-      .poll(
-        async () => {
-          const nextA = await paneA.boundingBox();
-          const settled =
-            nextA &&
-            prevA &&
-            Math.abs(nextA.width - prevA.width) < 1 &&
-            Math.abs(nextA.height - prevA.height) < 1;
-          prevA = nextA;
-          return Boolean(settled);
-        },
-        { intervals: [200, 200, 200, 400] }
-      )
-      .toBe(true);
+    await waitForStableBox(page, paneA);
     const acceptedA = await paneA.boundingBox();
     await expect
       .poll(async () => {
@@ -2153,22 +2123,7 @@ test.describe('Storage refusal UI rollback', () => {
 
     // Wait for pane B to settle after pane A expands,
     // then refuse pane B's resize.
-    let prevB = await paneB.boundingBox();
-    await expect
-      .poll(
-        async () => {
-          const nextB = await paneB.boundingBox();
-          const settled =
-            nextB &&
-            prevB &&
-            Math.abs(nextB.x - prevB.x) < 1 &&
-            Math.abs(nextB.y - prevB.y) < 1;
-          prevB = nextB;
-          return Boolean(settled);
-        },
-        { intervals: [250, 250, 250, 500] }
-      )
-      .toBe(true);
+    await waitForStableBox(page, paneB);
     refuseEnabled = true;
     const handleB = paneB.locator('.react-resizable-handle');
     await handleB.scrollIntoViewIfNeeded();
@@ -2492,10 +2447,21 @@ test.describe('Storage refusal UI rollback', () => {
     });
     expect(res.ok()).toBeTruthy();
 
+    let commentRefusalCount = 0;
+    let releaseSecondRefusal;
+    const secondGate = new Promise((resolve) => {
+      releaseSecondRefusal = resolve;
+    });
     const refused = await interceptStorageRefusal(
       page,
       testInfo,
-      (msg) => msg.cmd === 'update_comment'
+      (msg) => msg.cmd === 'update_comment',
+      {
+        getGate: () => {
+          commentRefusalCount += 1;
+          return commentRefusalCount === 2 ? secondGate : undefined;
+        },
+      }
     );
 
     await page.goto('/env/' + eid);
@@ -2513,7 +2479,7 @@ test.describe('Storage refusal UI rollback', () => {
     expect(refused).toHaveLength(1);
 
     // Continue typing without refocusing; an external comment update must not
-    // clobber the active draft.
+    // clobber the active draft while the 2nd refusal is gated.
     await textarea.fill('second focused draft');
     const upd = await request.post('/events', {
       data: {
@@ -2526,6 +2492,8 @@ test.describe('Storage refusal UI rollback', () => {
     expect(upd.ok()).toBeTruthy();
     await expect(pane).toContainText('updated');
     await expect(textarea).toHaveValue('second focused draft');
+    releaseSecondRefusal();
+    await expect.poll(() => refused.length).toBe(2);
   });
 
   test('preserves dual-axis zoom and keeps polar layout clean', async ({
@@ -2606,5 +2574,62 @@ test.describe('Storage refusal UI rollback', () => {
       (el) => 'xaxis' in el.layout || 'yaxis' in el.layout
     );
     expect(polarHasXY).toBe(false);
+
+    // Mixed Cartesian + pie plot keeps Cartesian zoom across redraw.
+    const mixRes = await request.post('/events', {
+      data: {
+        eid,
+        win: 'mix',
+        layout: { title: 'Mixed' },
+        data: [
+          {
+            type: 'scatter',
+            x: [1, 2, 3],
+            y: [1, 4, 9],
+            name: 's',
+          },
+          {
+            type: 'pie',
+            values: [1, 2],
+            labels: ['a', 'b'],
+            domain: { x: [0.6, 1], y: [0, 1] },
+          },
+        ],
+      },
+    });
+    expect(mixRes.ok()).toBeTruthy();
+    const mixPlot = page
+      .locator('.layout .window', { hasText: 'Mixed' })
+      .locator('.js-plotly-plot');
+    await expect(mixPlot).toBeVisible();
+    await mixPlot.evaluate((el) =>
+      window.Plotly.relayout(el, {
+        'xaxis.autorange': false,
+        'xaxis.range': [1.2, 2.8],
+      })
+    );
+    const mixUpd = await request.post('/events', {
+      data: {
+        eid,
+        win: 'mix',
+        layout: { title: 'Mixed' },
+        data: [
+          { type: 'scatter', x: [1, 2, 3, 4], y: [1, 4, 9, 16], name: 's' },
+          {
+            type: 'pie',
+            values: [1, 2],
+            labels: ['a', 'b'],
+            domain: { x: [0.6, 1], y: [0, 1] },
+          },
+        ],
+      },
+    });
+    expect(mixUpd.ok()).toBeTruthy();
+    await expect
+      .poll(() => mixPlot.evaluate((el) => el.data[0].x.length))
+      .toBe(4);
+    expect(await mixPlot.evaluate((el) => el.layout.xaxis.range)).toEqual([
+      1.2, 2.8,
+    ]);
   });
 });

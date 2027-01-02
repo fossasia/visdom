@@ -208,42 +208,6 @@ const TRACES_3D = [
   'surface',
   'volume',
 ];
-const NON_CARTESIAN_TYPES = new Set([
-  ...TRACES_3D,
-  'pie',
-  'funnelarea',
-  'sankey',
-  'sunburst',
-  'treemap',
-  'icicle',
-  'table',
-  'parcoords',
-  'parcats',
-  'splom',
-  'polar',
-  'scatterpolar',
-  'scatterpolargl',
-  'barpolar',
-  'geo',
-  'scattergeo',
-  'choropleth',
-  'mapbox',
-  'scattermapbox',
-  'choroplethmapbox',
-  'densitymapbox',
-  'map',
-  'scattermap',
-  'choroplethmap',
-  'densitymap',
-  'ternary',
-  'scatterternary',
-  'carpet',
-  'contourcarpet',
-  'scattercarpet',
-  'indicator',
-  'smith',
-  'scattersmith',
-]);
 
 // On a scroll Plotly writes the camera from before it to the layout, so take
 // the camera from the scene itself. One set by the script is left alone.
@@ -285,6 +249,16 @@ var PlotPane = (props) => {
   const plotEditSeqRef = useRef(0);
   const processedPlotResetEventsRef = useRef(new WeakSet());
   const seenLayouts = useRef(new WeakSet());
+  const lastLayoutRef = useRef(null);
+  const syncLastLayout = () => {
+    const prevLayoutPair = lastLayoutRef.current;
+    if (!prevLayoutPair) return;
+    for (const key of Object.keys(prevLayoutPair.plotly)) {
+      if (key !== 'shapes' && key !== 'annotations') {
+        prevLayoutPair.source[key] = prevLayoutPair.plotly[key];
+      }
+    }
+  };
   const redrawn = useRef(Promise.resolve(true));
   const pendingOperations = useRef(new Set());
   const plotGeneration = useRef(0);
@@ -538,6 +512,8 @@ var PlotPane = (props) => {
         .concat(newer);
     }
 
+    syncLastLayout();
+
     if (previousContent && content) {
       // Retain trace visibility between old and new plots
       let trace_visibility_by_name = {};
@@ -662,6 +638,7 @@ var PlotPane = (props) => {
 
   const newPlot = () => {
     if (!content || !content.data) return;
+    syncLastLayout();
     var data = content.data;
 
     // add smoothed line plots for existing line plots
@@ -751,24 +728,9 @@ var PlotPane = (props) => {
       layout.margin.b = Math.max(layout.margin.b || 60, 100);
     }
 
-    // Keep axis containers shared on content.layout for Cartesian plots
-    // (including secondary axes like xaxis2/yaxis2) so Plotly zoom updates
-    // remain visible to subsequent redraws and mergeAxisZoom, while shapes
-    // and annotations stay deep-copied and isolated for rollback.
-    const isCartesian = !content.data?.some((d) =>
-      NON_CARTESIAN_TYPES.has(d?.type)
-    );
-    if (isCartesian) {
-      layout.xaxis = layout.xaxis || {};
-      layout.yaxis = layout.yaxis || {};
-      const extraAxes = (content.data || [])
-        .flatMap((trace) => [trace?.xaxis, trace?.yaxis])
-        .filter((axisID) => /^[xy]\d+$/.test(axisID));
-      for (const axisID of new Set(extraAxes)) {
-        const axis = axisID[0] + 'axis' + axisID.slice(1);
-        layout[axis] = layout[axis] || {};
-      }
-    }
+    // Isolate shapes and annotations from content.layout for storage-refusal
+    // rollback; sync all other Plotly-mutated keys (axes, polar, geo, map,
+    // ternary, etc.) back onto source before each redraw so zoom/pan survives.
     const pendingEdited = unansweredSaves.current
       .filter((s) => s.frame === frame)
       .reduce((acc, s) => Object.assign(acc, s.patch), {});
@@ -787,6 +749,7 @@ var PlotPane = (props) => {
             ? JSON.parse(JSON.stringify(layout.annotations))
             : undefined,
     };
+    lastLayoutRef.current = { source: layout, plotly: layoutForPlotly };
 
     // draw / redraw plot with layout-options
     redrawn.current = Plotly.react(
