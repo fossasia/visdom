@@ -1560,6 +1560,93 @@ def test_mesh_3d_builds_scene_layout(capture_send):
     assert "scene" in sent["payload"]["layout"]
 
 
+def test_mesh_masked_coordinates_are_missing(capture_send):
+    """Regression: np.asarray() dropped the mask, so a masked vertex
+    coordinate was serialized as its hidden value."""
+    X = np.ma.masked_array(
+        [[0.0, 0.0, 0.0], [1.0, 100.0, 0.0], [0.0, 1.0, 0.0]],
+        mask=[[False, False, False], [False, True, False], [False, False, False]],
+    )
+    sent = capture_send(lambda v: v.mesh(X))
+    trace = sent["payload"]["data"][0]
+    # Without polygons Plotly triangulates from x/y, so a point with a
+    # masked x or y is dropped instead of sent as null.
+    assert trace["x"] == [0.0, 0.0]
+    assert trace["y"] == [0.0, 1.0]
+    assert trace["z"] == [0.0, 0.0]
+
+    # A masked z stays null, which leaves a hole in the mesh.
+    X = np.ma.masked_array(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 100.0], [0.0, 1.0, 0.0]],
+        mask=[[False, False, False], [False, False, True], [False, False, False]],
+    )
+    sent = capture_send(lambda v: v.mesh(X))
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == [0.0, 1.0, 0.0]
+    assert trace["y"] == [0.0, 0.0, 1.0]
+    assert trace["z"] == [0.0, None, 0.0]
+
+
+@pytest.mark.parametrize("with_edges", [False, True])
+def test_mesh_2d_masked_coordinates_are_missing(capture_send, with_edges):
+    X = np.ma.array(
+        [[0.0, 0.0], [1.0, 100.0], [0.0, 1.0]],
+        mask=[[False, False], [False, True], [False, False]],
+    )
+    Y = np.array([[0, 1], [1, 2]]) if with_edges else None
+    sent = capture_send(lambda v: v.mesh(X, Y))
+    trace = sent["payload"]["data"][0]
+    if with_edges:
+        assert trace["x"] == [0.0, 1.0, None, 1.0, 0.0, None]
+        assert trace["y"] == [0.0, None, None, None, 1.0, None]
+    else:
+        assert trace["x"] == [0.0, 1.0, 0.0, 0.0]
+        assert trace["y"] == [0.0, None, 1.0, 0.0]
+
+
+@pytest.mark.parametrize("dimensions", [2, 3])
+def test_mesh_rejects_masked_vertex_indices(capture_send, dimensions):
+    X = np.zeros((3, dimensions))
+    Y = np.ma.array([list(range(dimensions))])
+    Y[0, 1] = np.ma.masked
+    with pytest.raises(AssertionError, match="masked vertex indices"):
+        capture_send(lambda v: v.mesh(X, Y))
+
+
+@pytest.mark.parametrize("dimensions", [2, 3])
+@pytest.mark.parametrize("with_polygons", [False, True])
+@pytest.mark.parametrize("mask_middle", [False, True])
+def test_mesh_matrix_payload_is_flat(
+    capture_send, dimensions, with_polygons, mask_middle
+):
+    X = np.matrix([[0, 0, 0], [1, 100, 0], [0, 1, 0]])[:, :dimensions]
+    if mask_middle:
+        mask = np.zeros(X.shape, dtype=bool)
+        mask[1, 1] = True
+        X = np.ma.array(X, mask=mask)
+    Y = np.matrix([list(range(dimensions))]) if with_polygons else None
+    sent = capture_send(lambda v: v.mesh(X, Y))
+    trace = sent["payload"]["data"][0]
+    middle = None if mask_middle else 100
+    if dimensions == 3 and mask_middle and not with_polygons:
+        # Masked y without polygons: the point is dropped (see above).
+        assert trace["x"] == [0, 0]
+        assert trace["y"] == [0, 1]
+        assert trace["z"] == [0, 0]
+    elif dimensions == 3:
+        assert trace["x"] == [0, 1, 0]
+        assert trace["y"] == [0, middle, 1]
+        assert trace["z"] == [0, 0, 0]
+        if with_polygons:
+            assert (trace["i"], trace["j"], trace["k"]) == ([0], [1], [2])
+    elif with_polygons:
+        assert trace["x"] == [0, 1, None]
+        assert trace["y"] == [0, middle, None]
+    else:
+        assert trace["x"] == [0, 1, 0, 0]
+        assert trace["y"] == [0, middle, 1, 0]
+
+
 def test_mesh_3d_aspectmode_forwarded_to_scene(capture_send):
     """aspectmode opt reaches layout.scene for a 3D mesh."""
     X = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])

@@ -6735,14 +6735,19 @@ class Visdom(object):
         _title2str(opts)
         _assert_opts(opts)
 
-        X = np.asarray(X)
+        X = _plain_array(X)
         assert X.ndim == 2, "X must have 2 dimensions"
         assert X.shape[1] == 2 or X.shape[1] == 3, "X must have 2 or 3 columns"
         is3d = X.shape[1] == 3
 
         ispoly = Y is not None
+        if is3d and not ispoly:
+            # Plotly cannot triangulate a 3D mesh whose x or y is null, so
+            # drop those points; a masked z stays null and leaves a hole.
+            X = X[~np.ma.getmaskarray(X)[:, :2].any(axis=1)]
         if ispoly:
-            Y = np.asarray(Y)
+            Y = _plain_array(Y)
+            assert not np.ma.is_masked(Y), "Y must not contain masked vertex indices"
             assert Y.ndim == 2, "Y must have 2 dimensions"
             assert Y.shape[1] == X.shape[1], "X and Y must have same number of columns"
             if np.issubdtype(Y.dtype, np.unsignedinteger) and np.any(Y >= len(X)):
