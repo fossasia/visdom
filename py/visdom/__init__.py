@@ -6510,8 +6510,9 @@ class Visdom(object):
 
         return self.scatter(X=data, Y=labels, opts=opts, win=win, env=env)
 
-    @pytorch_wrap
-    def sunburst(self, labels, parents, values=None, win=None, env=None, opts=None):
+    def sunburst(
+        self, labels, parents, values=None, win=None, env=None, opts=None, *, ids=None
+    ):
         """
         This function draws a sunburst chart. It takes two input arrays:
         `labels` and `parents`. Values from the `labels` array define the
@@ -6528,8 +6529,13 @@ class Visdom(object):
         some sectors don't have a known value, rather than passing NaN.
 
 
-        Examples: `vis.sunburst(labels, parents, opts)` or
-        `vis.sunburst(labels, parents, values, opts)`
+        Optional `ids` assigns each sector a unique, non-empty string ID.
+        When supplied, `parents` references these IDs instead of labels so
+        display labels may repeat. Without IDs, labels identify sectors as
+        before. Supply one ID for every label; masked IDs are not allowed.
+
+        Examples: `vis.sunburst(labels, parents, opts=opts)` or
+        `vis.sunburst(labels, parents, values, opts=opts, ids=ids)`
 
         The following `opts` are supported:
 
@@ -6550,6 +6556,9 @@ class Visdom(object):
         _assert_opts(opts)
         _assert_sunburst_opts(opts)
 
+        # Convert the original tensor inputs as before, without coercing a
+        # mixed list of IDs into strings before we can validate its elements.
+        labels, parents, values = map(_to_numpy, (labels, parents, values))
         labels = np.squeeze(np.asarray(labels))
         parents = np.squeeze(np.asarray(parents))
         assert labels.ndim <= 1, "labels should be one-dimensional"
@@ -6593,6 +6602,26 @@ class Visdom(object):
 
         if opts.get("maxdepth") is not None:
             data_dict[0]["maxdepth"] = opts.get("maxdepth")
+
+        if ids is not None:
+            id_array = np.atleast_1d(np.squeeze(np.ma.asarray(ids, dtype=object)))
+            if id_array.ndim != 1:
+                raise ValueError("ids should be one-dimensional")
+            if len(id_array) != len(labels):
+                raise ValueError("length of ids should be equal to length of labels")
+            if np.ma.is_masked(id_array):
+                raise ValueError("ids cannot contain masked entries")
+            ids = id_array.tolist()
+            if any(not isinstance(node_id, str) or not node_id for node_id in ids):
+                raise ValueError("ids must be non-empty strings")
+            id_set = set(ids)
+            if len(id_set) != len(ids):
+                raise ValueError("ids must be unique")
+            if any(
+                parent and parent not in id_set for parent in data_dict[0]["parents"]
+            ):
+                raise ValueError("parents must reference ids or be empty for roots")
+            data_dict[0]["ids"] = ids
 
         if values is not None:
             try:

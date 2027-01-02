@@ -63,6 +63,56 @@ def test_sunburst_sends_labels_and_parents(capture_send):
     assert trace(sent)["parents"] == ["", "a"]
 
 
+@pytest.mark.parametrize("make_ids", [list, tuple, np.array])
+def test_sunburst_distinguishes_repeated_labels_with_ids(capture_send, make_ids):
+    labels = ["Root", "Train", "Validation", "Loss", "Loss"]
+    ids = ["root", "train", "val", "train/loss", "val/loss"]
+    parents = ["", "root", "root", "train", "val"]
+    sent = capture_send(
+        lambda v: v.sunburst(labels, parents, [0, 0, 0, 3, 5], ids=make_ids(ids))
+    )
+    data = trace(sent)
+    assert data["labels"] == labels
+    assert data["ids"] == ids
+    assert data["parents"] == parents
+    assert data["values"] == [0, 0, 0, 3, 5]
+
+
+def test_sunburst_ids_preserve_single_node_and_none_root(capture_send):
+    sent = capture_send(lambda v: v.sunburst(["Root"], [None], ids=["root"]))
+    assert trace(sent)["ids"] == ["root"]
+    assert trace(sent)["parents"] == [""]
+    assert "values" not in trace(sent)
+
+
+def test_sunburst_legacy_positional_arguments_stay_unchanged(capture_send):
+    sent = capture_send(
+        lambda v: v.sunburst(["A"], [""], [1], "window", "env", {"title": "A"})
+    )
+    assert "ids" not in trace(sent)
+    assert sent["payload"]["win"] == "window"
+    assert sent["payload"]["eid"] == "env"
+    assert sent["payload"]["opts"]["title"] == "A"
+
+
+@pytest.mark.parametrize(
+    "ids, parents, message",
+    [
+        (["root"], ["", "root"], "length of ids"),
+        (["root", "root"], ["", "root"], "ids must be unique"),
+        (["root", ""], ["", "root"], "non-empty strings"),
+        (["root", None], ["", "root"], "non-empty strings"),
+        (["root", 1], ["", "root"], "non-empty strings"),
+        (["root", "child"], ["", "Root"], "parents must reference ids"),
+        (np.array([["a", "b"], ["c", "d"]]), ["", "a"], "one-dimensional"),
+        (np.ma.array(["root", "child"], mask=[False, True]), ["", "root"], "masked"),
+    ],
+)
+def test_sunburst_rejects_invalid_ids(offline_client, ids, parents, message):
+    with pytest.raises(ValueError, match=message):
+        offline_client.sunburst(["Root", "Child"], parents, ids=ids)
+
+
 def test_sunburst_omits_values_when_none_are_given(capture_send):
     """Plotly then sizes each sector by its number of leaves."""
     sent = capture_send(

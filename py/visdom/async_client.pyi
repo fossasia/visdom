@@ -629,6 +629,8 @@ class AsyncVisdom:
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,
+        *,
+        ids: Optional[Tensor] = ...,
     ) -> _SendReturn: ...
     async def dual_axis_lines(
         self,

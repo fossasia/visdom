@@ -1307,7 +1307,18 @@ The following `opts` are supported:
 This function draws a sunburst chart. It takes two input arrays: `labels` and `parents`.
 Values from the `labels` array define the sector's label or name. Values from the `parents` array define the hierarchical structure, indicating which parent sector a sector belongs to -- note that at least one entry in `parents` must be an empty string `""`, marking the root of the hierarchy. Keep in mind that the `labels` and `parents` arrays must be of equal length. There is an optional third array called `values`, which is used to display a numerical value when hovering over a sector. If provided, the `values` array must be the same length as `labels` and `parents`, and must contain only finite, non-negative real numbers.
 
-Examples: `vis.sunburst(labels, parents, opts)` or `vis.sunburst(labels, parents, values, opts)`
+Use the optional keyword-only `ids` argument to give each sector a unique, non-empty string ID, even when display labels repeat. Supply one ID per label; in this mode, `parents` refers to IDs rather than labels, and an empty string still marks a root. Without `ids`, the original label-based behavior is unchanged.
+
+```python
+vis.sunburst(
+    labels=["Root", "Train", "Validation", "Loss", "Loss"],
+    parents=["", "root", "root", "train", "val"],
+    values=[0, 0, 0, 3, 5],
+    ids=["root", "train", "val", "train/loss", "val/loss"],
+)
+```
+
+Examples: `vis.sunburst(labels, parents, opts=opts)` or `vis.sunburst(labels, parents, values, opts=opts)`
 
 Following `opts` are currently supported:
 - `opts.font_size`    : define font size of label (`int`)
