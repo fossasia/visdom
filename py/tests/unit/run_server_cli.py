@@ -112,6 +112,16 @@ def restore_root_log_level():
     logging.getLogger().setLevel(previous)
 
 
+@pytest.mark.parametrize("flag", ["-h", "--help"])
+def test_cli_help_does_not_download_assets(monkeypatch, flag):
+    monkeypatch.setattr("sys.argv", ["visdom", flag])
+    with mock.patch.object(run_server, "download_scripts") as download:
+        with pytest.raises(SystemExit) as exc:
+            run_server.download_scripts_and_run()
+    assert exc.value.code == 0
+    download.assert_not_called()
+
+
 def test_the_default_base_url_becomes_an_empty_prefix(started):
     """Routes append their own leading slash, so the default must not add one."""
     assert started()["base_url"] == ""
@@ -577,3 +587,60 @@ def test_a_negative_or_too_short_idle_period_stops_the_command(started, value):
     with pytest.raises(SystemExit) as excinfo:
         started("-env_idle_seconds", value)
     assert excinfo.value.code == 2
+
+
+@pytest.mark.parametrize("option", ["max_poll_queue_bytes", "max_poll_queue_messages"])
+def test_poll_queue_limits_are_opt_in(started, option):
+    assert started()[option] == 0
+    assert started("-" + option, "4096")[option] == 4096
+    with pytest.raises(SystemExit) as excinfo:
+        started("-" + option, "-1")
+    assert excinfo.value.code == 2
+
+
+def test_serve_allows_in_memory_env_path_none(caplog, monkeypatch):
+    """_serve(env_path=None) logs cleanly and shuts down without TypeError."""
+    fake_app = mock.MagicMock()
+    fake_server = mock.MagicMock()
+    fake_socket = mock.MagicMock()
+    fake_socket.getsockname.return_value = ("127.0.0.1", 8097)
+
+    monkeypatch.setattr(
+        run_server, "Application", mock.MagicMock(return_value=fake_app)
+    )
+    monkeypatch.setattr(
+        run_server.tornado.httpserver,
+        "HTTPServer",
+        mock.MagicMock(return_value=fake_server),
+    )
+    monkeypatch.setattr(
+        run_server.tornado.netutil,
+        "bind_sockets",
+        mock.MagicMock(return_value=[fake_socket]),
+    )
+    monkeypatch.setattr(run_server, "_install_stop_handlers", lambda stop: stop.set())
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(
+            run_server._serve(
+                port=0,
+                hostname="localhost",
+                base_url="",
+                env_path=None,
+                readonly=False,
+                print_func=lambda _port: None,
+                user_credential=None,
+                use_frontend_client_polling=False,
+                bind_local=True,
+                eager_data_loading=False,
+                ssl_ctx=None,
+                save_interval=0,
+                save_threshold=0,
+            )
+        )
+
+    assert any(
+        "Working directory: None (in-memory)" in r.message for r in caplog.records
+    )
+    fake_server.stop.assert_called_once()
+    fake_app.shutdown_storage.assert_called_once()
