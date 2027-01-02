@@ -108,6 +108,11 @@ class TestComparisons(unittest.TestCase):
         self.assertTrue(match("lr = 0.010", {"lr": 0.01}))
         self.assertFalse(match("lr = 0.02", {"lr": 0.01}))
 
+    def test_float_string_equality_keeps_existing_rounding(self):
+        record = {"lr": "1.000000000000000056e-01"}
+        self.assertTrue(match("lr = 0.1", record))
+        self.assertFalse(match("lr != 0.1", record))
+
     def test_string_equality_exact(self):
         self.assertTrue(match("name = resnet50", self.record))
         self.assertFalse(match("name = resnet", self.record))
@@ -157,6 +162,25 @@ class TestContains(unittest.TestCase):
 
     def test_numeric_substring(self):
         self.assertTrue(match("name contains 50", {"name": "resnet50"}))
+
+    def test_contains_uses_type_aware_comparisons(self):
+        cases = [
+            ("flags contains true", [1], False),
+            ("flags contains 1", [True], False),
+            ("flags contains true", [True], True),
+            ("flags contains 1", [1], True),
+            ("flags contains 1", ["1"], True),
+            ("flags contains 1", ["1.0000000000000001"], False),
+            ("flags contains 1", ["1.0"], False),
+            ("flags contains 1", [1.0], True),
+            ("flags contains false", [0], False),
+            ("flags contains 0", [False], False),
+            ("flags contains false", ["false"], True),
+            ('flags contains "cat"', "catfish", True),
+        ]
+        for query, value, expected in cases:
+            with self.subTest(query=query, value=value):
+                self.assertIs(match(query, {"flags": value}), expected)
 
 
 class TestLogicAndPrecedence(unittest.TestCase):
