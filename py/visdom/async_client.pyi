@@ -32,6 +32,7 @@ from typing import (
     Mapping,
     Optional,
     Set,
+    SupportsIndex,
     Text,
     Tuple,
     Type,
@@ -316,13 +317,16 @@ class AsyncVisdom:
     async def get_window_data(
         self, win: _OptStr = ..., env: _OptStr = ...
     ) -> _SendReturn: ...
+    async def get_window_history(
+        self, win: Text, env: _OptStr = ..., *, offset: int = ..., limit: int = ...
+    ) -> Optional[_SendReturn]: ...
     async def set_window_data(
         self, data: Any, win: _OptStr = ..., env: _OptStr = ...
     ) -> _SendReturn: ...
     async def delete_env(self, env: Text) -> _SendReturn: ...
     async def delete_envs(self, env_list: _EnvIds) -> _SendReturn: ...
     async def fork_env(self, prev_eid: Text, eid: Text) -> _SendReturn: ...
-    async def get_env_list(self) -> List[Text]: ...
+    async def get_env_list(self) -> Optional[List[Text]]: ...
     async def get_env_state(self, env: Text) -> Optional[Mapping[Text, Any]]: ...
     async def win_exists(self, win: Text, env: _OptStr = ...) -> Optional[bool]: ...
     async def check_connection(
@@ -377,13 +381,13 @@ class AsyncVisdom:
         opts: _OptOps = ...,
     ) -> _SendReturn: ...
     async def update_image_slider(
-        self, win: Text, index: Union[int, float], env: _OptStr = ...
+        self, win: Text, index: Union[int, float, Tensor], env: _OptStr = ...
     ) -> _SendReturn: ...
     async def images(
         self,
         tensor: Tensor,
         nrow: int = ...,
-        padding: int = ...,
+        padding: SupportsIndex = ...,
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,
@@ -401,6 +405,15 @@ class AsyncVisdom:
         tensor: Tensor = ...,
         dim: Text = ...,
         videofile: _OptPath = ...,
+        win: _OptStr = ...,
+        env: _OptStr = ...,
+        opts: _OptOps = ...,
+    ) -> _SendReturn: ...
+    async def gif(
+        self,
+        tensor: Optional[Tensor] = ...,
+        dim: Text = ...,
+        giffile: _OptPath = ...,
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,
@@ -487,6 +500,17 @@ class AsyncVisdom:
         precision: Optional[Tensor] = ...,
         recall: Optional[Tensor] = ...,
         pos_label: Union[int, float] = ...,
+        win: _OptStr = ...,
+        env: _OptStr = ...,
+        opts: _OptOps = ...,
+    ) -> _SendReturn: ...
+    async def calibration_curve(
+        self,
+        y_true: Tensor,
+        y_prob: Tensor,
+        n_bins: int = ...,
+        strategy: Text = ...,
+        pos_label: Optional[Union[int, float, str, bytes]] = ...,
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,
@@ -581,8 +605,8 @@ class AsyncVisdom:
     ) -> _SendReturn: ...
     async def html_table(
         self,
-        data: List[Any],
-        headers: Optional[List[Any]] = ...,
+        data: Tensor,
+        headers: Optional[Tensor] = ...,
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,
@@ -617,8 +641,8 @@ class AsyncVisdom:
     ) -> _SendReturn: ...
     async def table(
         self,
-        data: List[Any],
-        headers: Optional[List[Any]] = ...,
+        data: Tensor,
+        headers: Optional[Tensor] = ...,
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,
