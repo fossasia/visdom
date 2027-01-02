@@ -14,9 +14,6 @@ from visdom import Visdom
 from visdom.server.app import Application
 from visdom.utils.server_utils import escape_eid
 
-pytest.importorskip("transformers")
-from visdom.loggers import VisdomCallback
-
 pytestmark = pytest.mark.integration
 
 
@@ -30,6 +27,9 @@ class TestInMemoryTracking(VisdomHTTPTestCase):
         return response.body.decode()
 
     def test_existing_run_is_preserved_and_next_trial_can_track(self):
+        pytest.importorskip("transformers")
+        from visdom.loggers import VisdomCallback
+
         with (
             patch.object(Visdom, "_start_session_reaper"),
             patch.object(Visdom, "_handle_post", side_effect=self.post),

@@ -1185,6 +1185,64 @@ def test_tight_layout_keeps_explicit_plotly_axis_settings(capture_send, override
     assert sent["payload"]["layout"]["yaxis"] == {"automargin": False}
 
 
+def test_update_window_opts_accepts_none_opts(capture_send):
+    sent = capture_send(lambda v: v.update_window_opts("w1", None))
+    assert sent["endpoint"] == "update"
+    assert sent["payload"]["opts"] == {}
+    assert sent["payload"]["layout"] == {}
+
+
+def test_update_window_opts_casts_numeric_title_to_string(capture_send, caplog):
+    caller_opts = {"title": 42}
+    with caplog.at_level("WARNING"):
+        sent = capture_send(lambda v: v.update_window_opts("w1", caller_opts))
+    assert caller_opts == {"title": 42}
+    assert sent["payload"]["opts"]["title"] == "42"
+    assert sent["payload"]["layout"]["title"] == {"text": "42"}
+    assert "Numerical title 42" in caplog.text
+
+
+@requires_assertions
+@pytest.mark.parametrize(
+    "opts, message",
+    [
+        ({"title": ["bad"]}, "title should be a string"),
+        ({"title": True}, "title should be a string"),
+        ({"opacity": 2}, "opacity should be a number between 0 and 1"),
+        ({"colormap": 123}, "colormap should be string"),
+        ({"aspectratio": {}}, "aspectratio needs at least one"),
+        ({"aspectratio": {"x": None}}, "aspectratio needs at least one"),
+        ({"aspectratio": {"x": -1}}, "finite positive numbers"),
+        ({"aspectratio": {"x": 0}}, "finite positive numbers"),
+        ({"aspectratio": {"x": True}}, "finite positive numbers"),
+        ({"aspectratio": {"x": 1 + 2j}}, "finite positive numbers"),
+        ({"aspectratio": {"x": float("nan")}}, "finite positive numbers"),
+        ({"aspectratio": {"x": float("inf")}}, "finite positive numbers"),
+        ({"aspectratio": {"w": 1}}, "aspectratio keys should be in"),
+        ("not-a-dict", "opts should be a dict"),
+    ],
+)
+def test_update_window_opts_rejects_invalid_opts(offline_client, opts, message):
+    with pytest.raises(AssertionError, match=message):
+        offline_client.update_window_opts("w1", opts)
+
+
+def test_update_window_opts_allows_partial_aspectratio(capture_send):
+    opts = {"aspectratio": {"x": 2}}
+    sent = capture_send(lambda v: v.update_window_opts("w1", opts))
+    assert sent["payload"]["layout"]["scene"] == opts
+    assert sent["payload"]["opts"] == opts
+
+
+def test_update_window_opts_strips_none_axes_in_partial_aspectratio(capture_send):
+    caller_ar = {"x": 2, "y": None}
+    caller_opts = {"aspectratio": caller_ar}
+    sent = capture_send(lambda v: v.update_window_opts("w1", caller_opts))
+    assert caller_ar == {"x": 2, "y": None}
+    assert sent["payload"]["opts"] == {"aspectratio": {"x": 2}}
+    assert sent["payload"]["layout"]["scene"] == {"aspectratio": {"x": 2}}
+
+
 # ------------------------------------------------------------ embeddings ----
 
 FEATURES = np.array([[0.0, 1.0], [1.0, 0.0], [0.5, 0.5]])

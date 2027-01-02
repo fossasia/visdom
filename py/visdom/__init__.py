@@ -884,7 +884,7 @@ def _dashCheck(dash, K):
     return dash
 
 
-def _assert_opts(opts):
+def _assert_opts(opts, *, partial=False):
     remove_nones = ["title"]
     for to_remove in remove_nones:
         if to_remove in opts and opts[to_remove] is None:
@@ -913,11 +913,21 @@ def _assert_opts(opts):
 
     if opts.get("aspectratio") is not None:
         ar = opts.get("aspectratio")
-        assert isinstance(ar, dict) and all(
-            k in ar for k in ("x", "y", "z")
-        ), "aspectratio should be a dict with 'x', 'y' and 'z' keys"
+        assert isinstance(ar, dict), "aspectratio should be a dict"
+        invalid = set(ar) - {"x", "y", "z"}
+        assert not invalid, "aspectratio keys should be in 'x', 'y' and 'z'"
+        if partial:
+            cleaned = {k: v for k, v in ar.items() if v is not None}
+            assert cleaned, "aspectratio needs at least one of 'x', 'y', 'z'"
+            opts["aspectratio"] = cleaned
+            keys = cleaned
+        else:
+            assert all(
+                k in ar for k in ("x", "y", "z")
+            ), "aspectratio should be a dict with 'x', 'y' and 'z' keys"
+            keys = ("x", "y", "z")
         assert all(
-            isnum(ar[k]) and math.isfinite(ar[k]) and ar[k] > 0 for k in ("x", "y", "z")
+            _is_finite_real(ar[k]) and ar[k] > 0 for k in keys
         ), "aspectratio values should be finite positive numbers"
 
     if opts.get("markersymbol"):
@@ -971,9 +981,10 @@ def _assert_opts(opts):
             0 <= opts.get("opacity") <= 1
         ), "opacity should be a number between 0 and 1"
 
-    if opts.get("fps"):
-        assert isnum(opts.get("fps")), "fps should be a number"
-        assert opts.get("fps") > 0, "fps must be greater than 0"
+    if opts.get("fps") is not None:
+        fps = opts.get("fps")
+        assert isnum(fps) and isinstance(fps, numbers.Real), "fps should be a number"
+        assert fps > 0, "fps must be greater than 0"
 
     if "title" in opts and opts.get("title") is not None:
         assert isstr(opts.get("title")), "title should be a string"
@@ -1206,6 +1217,17 @@ def _filter_binary_clf_inputs(y_true, y_score):
 
     if y_true_arr.shape[0] == 0:
         raise ValueError("y_true and y_score should be non-empty")
+    if y_score_arr.dtype == object:
+        if any(_is_missing(score) for score in y_score_arr):
+            raise ValueError("y_score should only contain finite values")
+        # Not astype(float), which would merge large integers.
+        y_score_arr = np.array(y_score_arr.tolist())
+    if (
+        y_score_arr.dtype == object
+        or y_score_arr.ndim != 1
+        or np.iscomplexobj(y_score_arr)
+    ):
+        raise ValueError("y_score should only contain real values")
     if not np.all(np.isfinite(y_score_arr)):
         raise ValueError("y_score should only contain finite values")
 
@@ -4550,7 +4572,9 @@ class Visdom(object):
             duration = max(20, int(round(duration_ms / 10.0)) * 10)
 
             loop_opt = opts.get("loop", 0)
-            if isinstance(loop_opt, bool):
+            if loop_opt is None:
+                loop = 0
+            elif isinstance(loop_opt, (bool, np.bool_)):
                 loop = 0 if loop_opt else None
             else:
                 loop = operator.index(loop_opt)
@@ -4582,7 +4606,13 @@ class Visdom(object):
         that layout object. Upgrade the Python client and server together to obtain
         this behavior; older peers may retain the previous layout resets.
         """
-        opts = {key: value for key, value in opts.items() if value is not None}
+        if opts is None:
+            opts = {}
+        else:
+            assert isinstance(opts, Mapping), "opts should be a dict"
+            opts = {key: value for key, value in opts.items() if value is not None}
+        _title2str(opts)
+        _assert_opts(opts, partial=True)
         layout = _opts2layout(opts, partial=True)
         # The window may be 3D, where the axes live under ``scene``. Only the
         # axes the opts name are sent; the server merges them into a 3D
@@ -5599,7 +5629,7 @@ class Visdom(object):
         - `opts.xmax`    : clip maximum value (`number`; default = `X:max()`)
         - `opts.columnnames`: `list` or `ndarray` containing x-axis labels
         - `opts.rownames`: `list` or `ndarray` containing y-axis labels
-        - `opts.nancolor`: if not None, color for plotting nan
+        - `opts.nancolor`: color for NaN and masked cells
                            (`string`; default = `None`)
         """
         validUpdateValues = [
@@ -5666,7 +5696,7 @@ class Visdom(object):
             # nan is plotted as transparent, so we just plot another trace as
             # background, before plotting real data.
             nantrace = {
-                "z": np.zeros_like(X).tolist(),
+                "z": np.zeros_like(X, subok=False).tolist(),
                 "x": data[0]["x"],
                 "y": data[0]["y"],
                 "type": "heatmap",
@@ -7184,17 +7214,20 @@ class Visdom(object):
 
         link_data = []
         seen = set()
+        first_positions = []
 
         def edge_key(edge):
             endpoints = tuple(edge[:2])
             return endpoints if directed else frozenset(endpoints)
 
-        for edge in input_edges:
+        for i, edge in enumerate(input_edges):
             key = edge_key(edge)
 
             if key not in seen:
                 seen.add(key)
                 link_data.append(tuple(edge[:2]))
+                if edgeLabels is not None:
+                    first_positions.append(i)
 
         node_data.sort()
 
@@ -7202,17 +7235,7 @@ class Visdom(object):
 
         if edgeLabels is not None:
             if len(edgeLabels) == len(input_edges):
-                labels_by_edge = {}
-
-                for i, edge in enumerate(input_edges):
-                    key = edge_key(edge)
-
-                    if key not in labels_by_edge:
-                        labels_by_edge[key] = edgeLabels[i]
-
-                resolved_edge_labels = [
-                    labels_by_edge[edge_key(edge)] for edge in link_data
-                ]
+                resolved_edge_labels = [edgeLabels[i] for i in first_positions]
 
             elif len(edgeLabels) == len(link_data):
                 resolved_edge_labels = [edgeLabels[i] for i in range(len(link_data))]

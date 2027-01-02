@@ -69,6 +69,12 @@ const safeJsonParse = (raw, fallback, onError) => {
   }
 };
 
+const escapeEid = (eid) =>
+  String(eid ?? '')
+    .trim()
+    .replace(/[/\\]/g, '_')
+    .replace(/[\n\r]/g, '-');
+
 // Only a /compare/ page joins several envs with '+'; an env name may contain
 // it too. The route is whichever of /env/ and /compare/ comes first.
 const isComparePage = () => {
@@ -76,6 +82,27 @@ const isComparePage = () => {
   const env = path.indexOf('/env/');
   const compare = path.indexOf('/compare/');
   return compare !== -1 && (env === -1 || compare < env);
+};
+
+const paneTitle = (pane) => {
+  if (!pane || pane.title == null) {
+    return '';
+  }
+  const raw =
+    typeof pane.title === 'object' && pane.title.text != null
+      ? pane.title.text
+      : pane.title;
+  if (typeof raw === 'string') {
+    return raw;
+  }
+  if (typeof raw === 'object') {
+    return '';
+  }
+  try {
+    return String(raw);
+  } catch {
+    return '';
+  }
 };
 
 var use_envs = null;
@@ -114,12 +141,14 @@ const PaneWrapper = React.memo(
     const finalHeight =
       (height !== undefined && height > 0 ? height - 2 : defaultHeight) -
       PANE_TITLE_BAR_HEIGHT;
+    const safeTitle = paneTitle(pane);
 
     return (
       <div ref={ref} style={{ width: '100%', height: '100%' }}>
         <Comp
           key={pane.id}
           {...pane}
+          title={safeTitle}
           envID={envID}
           onClose={onClose}
           onFocus={onFocus}
@@ -543,7 +572,8 @@ const App = () => {
     setState = true,
     tellServer = true
   ) => {
-    if (latestRef.current.sessionInfo.readonly) {
+    // a viewer can't close panes, but has to follow when the server does
+    if (tellServer && latestRef.current.sessionInfo.readonly) {
       return;
     }
     dropPendingPanes(paneID);
@@ -689,6 +719,10 @@ const App = () => {
     if (!connected) {
       return;
     }
+    const normalizedEnv = escapeEid(env);
+    if (!normalizedEnv) {
+      return;
+    }
 
     updateLayout(storeData.layout);
 
@@ -707,11 +741,13 @@ const App = () => {
         storedLayout || getLayoutItem(storeData.layout, paneID) || null;
     });
 
-    sendEnvSave(env, selection.envIDs[0], payload);
+    if (!sendEnvSave(normalizedEnv, selection.envIDs[0], payload)) {
+      return;
+    }
 
     let newEnvList = storeMeta.envList;
-    if (newEnvList.indexOf(env) === -1) {
-      newEnvList.push(env);
+    if (newEnvList.indexOf(normalizedEnv) === -1) {
+      newEnvList.push(normalizedEnv);
     }
     let layoutLists = storeMeta.layoutLists;
 
@@ -730,9 +766,22 @@ const App = () => {
     }));
     setSelection((prev) => ({
       ...prev,
-      envIDs: [env],
-      layoutID: env !== prev.envIDs[0] ? DEFAULT_LAYOUT : prev.layoutID,
+      envIDs: [normalizedEnv],
+      layoutID:
+        normalizedEnv !== prev.envIDs[0] ? DEFAULT_LAYOUT : prev.layoutID,
     }));
+    localStorage.setItem('envIDs', JSON.stringify([normalizedEnv]));
+    const pathname = window.location.pathname || '';
+    const envPathIdx = pathname.indexOf('/env/');
+    if (!isComparePage() && envPathIdx !== -1 && window.history?.replaceState) {
+      window.history.replaceState(
+        null,
+        '',
+        pathname.slice(0, envPathIdx) +
+          '/env/' +
+          encodeURIComponent(normalizedEnv)
+      );
+    }
   };
 
   const focusPane = (paneID, callback) => {
@@ -862,8 +911,8 @@ const App = () => {
       // Sort out things that were filtered away
       sorted = sorted.sort(function (a, b) {
         let diff =
-          (newPanes[a.i].title.match(filter) != null) -
-          (newPanes[b.i].title.match(filter) != null);
+          (paneTitle(newPanes[a.i]).match(filter) != null) -
+          (paneTitle(newPanes[b.i]).match(filter) != null);
         if (diff != 0) {
           return -diff;
         } else if (layoutID !== DEFAULT_LAYOUT) {
@@ -1097,7 +1146,7 @@ const App = () => {
           throw new Error('unrecognized pane type: ' + pane);
         }
         let panelayout = layoutById.get(id);
-        let isVisible = pane.title.match(filter);
+        let isVisible = paneTitle(pane).match(filter);
 
         var _height = Math.round(h2p(panelayout.h));
         var _width = Math.round(w2p(panelayout.w));
@@ -1192,7 +1241,7 @@ const App = () => {
       if (!li) return;
       paneData[id] = {
         type: pane.type,
-        title: pane.title || pane.type,
+        title: paneTitle(pane) || pane.type,
         content: pane.content,
         selected: pane.selected,
         initW: Math.max(280, Math.round(w2p(li.w))),

@@ -1233,8 +1233,11 @@ From the UI you can also draw a lasso around a subset of features. This will rer
 #### vis.update_window_opts
 
 Updates the supplied options of an existing window without replacing its plot data.
-Omitted options and options set to `None` are left unchanged. For example, changing
-only a title preserves the legend, axis ranges and custom margins:
+Passing `opts=None`, omitting options, or setting individual options to `None` leaves
+existing settings unchanged. Client-side validation applies the same option checks as
+plot creation (while allowing partial `aspectratio` dicts with at least one positive
+axis, omitting `None` axes), and numeric `title` values are coerced to strings. For
+example, changing only a title preserves the legend, axis ranges and custom margins:
 
 ```python
 vis.update_window_opts("loss", {"title": "Loss: epoch 5"})
@@ -1463,7 +1466,7 @@ The following `opts` are supported:
 - `opts.columnnames`: `list` or `ndarray` containing x-axis labels
 - `opts.rownames`   : `list` or `ndarray` containing y-axis labels
 - `opts.layoutopts` : `dict` of any additional options that the graph backend accepts for a layout. For example `layoutopts = {'plotly': {'legend': {'x':0, 'y':0}}}`.
-- `opts.nancolor`   : color for plotting `NaN`s. If this is `None`, `NaN`s will be plotted as transparent. (`string`; default = `None`)
+- `opts.nancolor`   : color for `NaN` and masked cells. If this is `None`, missing cells are transparent. (`string`; default = `None`)
 
 #### vis.confusion_matrix
 This function draws a confusion matrix for classification evaluation.
