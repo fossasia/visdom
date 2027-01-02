@@ -23,7 +23,9 @@ def main():
 
     viz = visdom.Visdom()
     params = {"optimizer": "adam", "epochs": 20, "hidden_units": 32}
-    logger = VisdomKerasLogger(viz, env="keras_run", log_every=5, params=params)
+    logger = VisdomKerasLogger(
+        viz, env="keras_run", log_every=5, params=params, log_epoch_duration=True
+    )
 
     model = keras.Sequential(
         [

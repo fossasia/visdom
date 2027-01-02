@@ -6,6 +6,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import datetime
+import time
 import warnings
 
 from visdom.tracking.graphs import _send_accepted
@@ -48,6 +49,11 @@ class VisdomKerasLogger(Callback):
     When enabled, the optimizer's current learning rate is read (not
     computed — it's whatever the optimizer already has) and plotted
     alongside the batch metrics as "lr".
+
+    Set log_epoch_duration=True to plot elapsed wall time per epoch in a
+    separate window. Timing spans this callback's epoch-begin to epoch-end
+    hooks, including validation and other callbacks executed between them.
+    Timings are plotted only and are not recorded in experiment metrics.
 
     Each call to viz.line() is a synchronous network request, made on
     the training thread. Pick a log_every large enough that it doesn't
@@ -95,7 +101,9 @@ class VisdomKerasLogger(Callback):
             model.fit(x_train, y_train, epochs=10, callbacks=[logger])
     """
 
-    def __init__(self, viz, env=None, log_every=None, params=None):
+    def __init__(
+        self, viz, env=None, log_every=None, params=None, log_epoch_duration=False
+    ):
         super().__init__()
         self.viz = viz
         client_env = getattr(viz, "env", None)
@@ -113,6 +121,12 @@ class VisdomKerasLogger(Callback):
             if log_every < 1:
                 raise ValueError("log_every must be >= 1, got {}".format(log_every))
         self.log_every = log_every
+        if not isinstance(log_epoch_duration, bool):
+            raise TypeError("log_epoch_duration must be a bool")
+        self.log_epoch_duration = log_epoch_duration
+        self._epoch_started = None
+        self._duration_win = None
+        self._duration_needs_replace = False
         if params is not None and not isinstance(params, dict):
             raise TypeError("params must be a dict of {name: value}")
         self._params = params
@@ -151,6 +165,8 @@ class VisdomKerasLogger(Callback):
 
     def on_train_begin(self, logs=None):
         self._step = 0
+        self._epoch_started = None
+        self._duration_needs_replace = self._duration_win is not None
         if self._params is not None:
             try:
                 reply = self.viz.experiment(params=self._params, env=self.env)
@@ -169,7 +185,46 @@ class VisdomKerasLogger(Callback):
         win = self.viz.line(**kwargs)
         return win if _send_accepted(self.viz, win) else None
 
+    def on_epoch_begin(self, epoch, logs=None):
+        if self.log_epoch_duration:
+            self._epoch_started = (epoch, time.perf_counter())
+
     def on_epoch_end(self, epoch, logs=None):
+        started, self._epoch_started = self._epoch_started, None
+        if self.log_epoch_duration and started is not None and started[0] == epoch:
+            duration = time.perf_counter() - started[1]
+            try:
+                if self._duration_win is None:
+                    win = self._line(
+                        X=[epoch],
+                        Y=[duration],
+                        env=self.env,
+                        name="duration",
+                        opts={
+                            "title": "Epoch duration",
+                            "xlabel": "epoch",
+                            "ylabel": "seconds",
+                        },
+                    )
+                    if win:
+                        self._duration_win = win
+                        self._duration_needs_replace = False
+                else:
+                    update = "replace" if self._duration_needs_replace else "append"
+                    reply = self._line(
+                        X=[epoch],
+                        Y=[duration],
+                        win=self._duration_win,
+                        env=self.env,
+                        name="duration",
+                        update=update,
+                    )
+                    if reply:
+                        self._duration_needs_replace = False
+            except Exception as e:
+                warnings.warn(
+                    "VisdomKerasLogger failed to log epoch duration: {}".format(e)
+                )
         if not logs:
             return
         if epoch == 0:

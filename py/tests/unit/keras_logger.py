@@ -84,6 +84,94 @@ class TestInit(unittest.TestCase):
             _logger(log_every=0)
 
 
+class TestEpochDuration(unittest.TestCase):
+    def test_duration_option_requires_bool(self):
+        with self.assertRaisesRegex(TypeError, "log_epoch_duration"):
+            _logger(log_epoch_duration="yes")
+
+    def test_duration_is_opt_in_and_works_without_metrics(self):
+        logger = _logger()
+        logger.on_epoch_begin(0)
+        logger.on_epoch_end(0)
+        logger.viz.line.assert_not_called()
+
+        logger = _logger(log_epoch_duration=True)
+        with patch("visdom.loggers.keras.time.perf_counter", side_effect=[1.0, 3.5]):
+            logger.on_train_begin()
+            logger.on_epoch_begin(0)
+            logger.on_epoch_end(0)
+        call = logger.viz.line.call_args.kwargs
+        self.assertEqual(call["Y"], [2.5])
+        self.assertEqual(call["X"], [0])
+        self.assertEqual(call["opts"]["ylabel"], "seconds")
+
+    def test_new_fit_replaces_existing_window_even_with_nonzero_start_epoch(self):
+        logger = _logger(log_epoch_duration=True)
+        with patch(
+            "visdom.loggers.keras.time.perf_counter", side_effect=[1, 2, 3, 5, 6, 9]
+        ):
+            logger.on_train_begin()
+            logger.on_epoch_begin(0)
+            logger.on_epoch_end(0)
+            logger.on_epoch_begin(1)
+            logger.on_epoch_end(1)
+            logger.on_train_begin()
+            logger.on_epoch_begin(4)
+            logger.on_epoch_end(4)
+        calls = logger.viz.line.call_args_list
+        self.assertEqual(calls[1].kwargs["update"], "append")
+        self.assertEqual(calls[2].kwargs["update"], "replace")
+        self.assertEqual(calls[2].kwargs["X"], [4])
+
+    def test_mismatched_or_missing_begin_does_not_log(self):
+        logger = _logger(log_epoch_duration=True)
+        with patch("visdom.loggers.keras.time.perf_counter", return_value=1):
+            logger.on_epoch_end(0)
+            logger.on_epoch_begin(1)
+            logger.on_epoch_end(2)
+        logger.viz.line.assert_not_called()
+
+    def test_failed_replace_is_retried_before_append(self):
+        logger = _logger(log_epoch_duration=True)
+        logger.viz.line.side_effect = ["duration-win", False, "duration-win"]
+        with patch(
+            "visdom.loggers.keras.time.perf_counter", side_effect=[1, 2, 3, 4, 5, 6]
+        ):
+            logger.on_train_begin()
+            logger.on_epoch_begin(0)
+            logger.on_epoch_end(0)
+            logger.on_train_begin()
+            logger.on_epoch_begin(0)
+            logger.on_epoch_end(0)
+            logger.on_epoch_begin(1)
+            logger.on_epoch_end(1)
+        calls = logger.viz.line.call_args_list
+        self.assertEqual(calls[1].kwargs["update"], "replace")
+        self.assertEqual(calls[2].kwargs["update"], "replace")
+
+    def test_failed_initial_plot_is_retried(self):
+        logger = _logger(log_epoch_duration=True)
+        logger.viz.line.side_effect = [False, "duration-win"]
+        with patch("visdom.loggers.keras.time.perf_counter", side_effect=[1, 2, 3, 4]):
+            logger.on_train_begin()
+            logger.on_epoch_begin(0)
+            logger.on_epoch_end(0)
+            logger.on_epoch_begin(1)
+            logger.on_epoch_end(1)
+        self.assertEqual(logger._duration_win, "duration-win")
+        self.assertNotIn("update", logger.viz.line.call_args_list[1].kwargs)
+
+    def test_duration_is_not_added_to_experiment_metrics(self):
+        logger = _logger(log_epoch_duration=True, params={"lr": 0.1})
+        logger.viz.log_metrics.return_value = {"env_id": "test_env"}
+        with patch("visdom.loggers.keras.time.perf_counter", side_effect=[1, 3]):
+            logger.on_epoch_begin(0)
+            logger.on_epoch_end(0, {"loss": 0.5})
+        logger.viz.log_metrics.assert_called_once_with(
+            {"loss": 0.5}, step=0, env="test_env"
+        )
+
+
 class TestOnEpochEnd(unittest.TestCase):
     def setUp(self):
         self.logger = _logger()
