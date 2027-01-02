@@ -283,6 +283,84 @@ function renderContent(id, pane, pc) {
 
   // Embeddings
   if (t === 'embeddings') {
+    const dataPts = c && Array.isArray(c.data)
+      ? c.data.filter(
+        (p) => p && Array.isArray(p.position) && p.position.length >= 2
+          && Number.isFinite(p.position[0]) && Number.isFinite(p.position[1]),
+      )
+      : [];
+    if (dataPts.length) {
+      const escText = (s) => String(s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&#34;')
+        .replace(/'/g, '&#39;');
+      const palette = [
+        '#1f78b4', '#b2df8a', '#33a02c', '#fb9a99', '#e31a1c',
+        '#fdbf6f', '#ff7f00', '#6a3d9a', '#cab2d6', '#cccc00',
+      ];
+      const groups = new Map();
+      dataPts.forEach((p) => {
+        const key = p.group != null ? p.group : 0;
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(p);
+      });
+      const traces = [];
+      groups.forEach((pts, groupKey) => {
+        const firstLabel = pts[0].label;
+        const uniformLabel = firstLabel != null
+          && firstLabel !== ''
+          && pts.every((p) => p.label === firstLabel);
+        const colorIdx = typeof groupKey === 'number'
+          && Number.isFinite(groupKey)
+          && groupKey >= 0
+          ? Math.floor(groupKey) % palette.length
+          : 0;
+        const rawTexts = pts.map((p) => {
+          const parts = [];
+          if (p.name != null) parts.push(escText(p.name));
+          if (p.label != null) parts.push('Label: ' + escText(p.label));
+          return parts.join(' - ');
+        });
+        const hasAnyText = rawTexts.some((s) => s.length);
+        const texts = hasAnyText
+          ? rawTexts.map((s, idx) => (
+            s.length
+              ? s
+              : '(' + pts[idx].position[0] + ', ' + pts[idx].position[1] + ')'
+          ))
+          : rawTexts;
+        traces.push({
+          type: 'scatter',
+          mode: 'markers',
+          name: uniformLabel
+            ? escText(firstLabel)
+            : 'Group ' + escText(groupKey),
+          x: pts.map((p) => p.position[0]),
+          y: pts.map((p) => p.position[1]),
+          text: texts,
+          hoverinfo: hasAnyText ? 'text' : 'x+y',
+          marker: {
+            size: 6,
+            opacity: 0.85,
+            color: palette[colorIdx],
+          },
+        });
+      });
+      const w = mkEl('div');
+      w.style.cssText = 'width:100%;height:100%;min-height:160px';
+      pc.appendChild(w);
+      Plotly.newPlot(w, traces, {
+        autosize: true,
+        margin: { t: 20, b: 30, l: 30, r: 10 },
+        showlegend: traces.length > 1,
+        yaxis: { scaleanchor: 'x', scaleratio: 1 },
+      }, { responsive: true, modeBarButtonsToRemove: ['sendDataToCloud'] });
+      plotEls[id] = w;
+      return;
+    }
+
     let xs, ys, labels = (c && c.labels) || [];
 
     const pts = c && (c.points || c.embeddings);
