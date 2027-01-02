@@ -2146,6 +2146,23 @@ def test_replay_log_does_not_finish_a_run_whose_tags_failed(logging_client, fail
     assert any("1 logged experiment call(s) for 'main' failed" in m for m in messages)
 
 
+@pytest.mark.parametrize("status", [401, 402, 403, 500])
+def test_replay_log_does_not_take_an_error_for_stored_tags(logging_client, status):
+    """{"error": "..."} has the shape of a tags reply; only the status differs."""
+    logging_client.set_tags({"dataset": "cifar10"})
+    logging_client.finish_experiment()
+
+    def tags(endpoint, msg):
+        logging_client._last_response_status = status
+        return '{"error": "Workspace out of storage"}'
+
+    with patch("visdom.logger.warning") as warning:
+        sent = _replay_answering(logging_client, _ok, tags)
+    assert sent == [("experiments/tags", "set")]
+    messages = _warnings(warning)
+    assert any("not finishing the experiment for 'main'" in m for m in messages)
+
+
 @pytest.mark.parametrize("tags", [{"dataset": "cifar10"}, {}], ids=["set", "cleared"])
 def test_replay_log_finishes_a_run_whose_tags_were_stored(logging_client, tags):
     logging_client.set_tags(tags)
@@ -2492,6 +2509,7 @@ _METRIC = ("experiments/log", lambda v: v.log_metrics({"acc": 0.9}))
 _FINISH = ("experiments/log", lambda v: v.finish_experiment())
 _TAGS = ("experiments/tags", lambda v: v.set_tags({"a": "b"}))
 _FORK = ("fork_env", lambda v: v.fork_env("a", "b"))
+_DELETE = ("delete_env", lambda v: v.delete_env("a"))
 
 
 @pytest.mark.parametrize(
@@ -2509,6 +2527,12 @@ _FORK = ("fork_env", lambda v: v.fork_env("a", "b"))
         (403, _METRIC, True),
         (500, _TAGS, True),
         (None, _FORK, True),
+        # replaying a delete that never happened would lose the env
+        (200, _DELETE, True),
+        (401, _DELETE, False),
+        (403, _DELETE, False),
+        (500, _DELETE, False),
+        (None, _DELETE, False),
     ],
 )
 def test_a_call_the_server_turned_down_is_not_logged(

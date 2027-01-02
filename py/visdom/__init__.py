@@ -2653,10 +2653,11 @@ class Visdom(object):
         if "win" in msg and msg["win"] is None and create:
             msg["win"] = get_new_window_id()
 
-        # The server can turn an experiment call down, so it is logged after the
-        # reply, and only if a replay should make it.
+        # The server can turn these calls down, so they are logged after the
+        # reply, and only if a replay should make them.
         judged = not (from_log or self.offline) and (
-            endpoint == "fork_env" or endpoint.startswith("experiments/")
+            endpoint in ("delete_env", "fork_env")
+            or endpoint.startswith("experiments/")
         )
         if judged:
             sent_at = time.time()
@@ -2673,13 +2674,15 @@ class Visdom(object):
             # If offline, don't even try to post
             return msg["win"] if "win" in msg else True
 
+        reply = False
         try:
-            return self._handle_post(
+            reply = self._handle_post(
                 "{0}:{1}{2}/{3}".format(
                     self.server, self.port, self.base_url, endpoint
                 ),
                 data=json.dumps(msg, cls=NanSafeEncoder),
             )
+            return reply
         except requests.exceptions.SSLError as e:
             ssl_msg = (
                 "SSL certificate verification failed for {}:{}. "
@@ -2716,14 +2719,20 @@ class Visdom(object):
                     traceback.print_exc()
                 return False
         finally:
-            # Refused as invalid (400), or as the run is over (409): not logged. A
-            # finish is, since a retry gets 409 for the finish that went through.
-            status = self._last_response_status
-            if judged and (
-                status not in (400, 409)
-                or (status == 409 and msg.get("action") == "finish")
-            ):
-                self._log(msg, endpoint, sent_at)
+            if judged:
+                status = self._last_response_status
+                if endpoint == "delete_env":
+                    # A replay must not delete an env the server kept.
+                    keep = reply is not False and (status is None or status < 300)
+                else:
+                    # Refused as invalid (400), or as the run is over (409): not
+                    # logged. A finish is, since a retry gets 409 for the finish
+                    # that went through.
+                    keep = status not in (400, 409) or (
+                        status == 409 and msg.get("action") == "finish"
+                    )
+                if keep:
+                    self._log(msg, endpoint, sent_at)
 
     def save(self, envs):
         """
@@ -3413,7 +3422,8 @@ class Visdom(object):
                 if refused or reply == "win does not exist":
                     dropped[eid] += 1
                 continue
-            if self.offline or _replay_recorded(endpoint, msg, reply):
+            # An error can look like a stored write: {"error": "..."} reads as tags.
+            if self.offline or (not refused and _replay_recorded(endpoint, msg, reply)):
                 if finish:
                     running.discard(eid)
                     done.add(eid)
