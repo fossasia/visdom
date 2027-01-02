@@ -747,6 +747,7 @@ def test_new_window_id_is_prefixed():
         (np.float64(5.0), 5),
         (np.longdouble(2) ** 64, 2**64),
         (np.array([6]), 6),
+        (np.ma.array([7], mask=[False]), 7),
     ],
 )
 def test_slider_index_normalises_to_int(index, expected):
@@ -783,6 +784,20 @@ def test_slider_index_rejects_multi_element_arrays():
     """An array has to hold exactly one value to be an index."""
     with pytest.raises(TypeError):
         _coerce_image_slider_index(np.array([1, 2]))
+
+
+@pytest.mark.parametrize(
+    "index",
+    [
+        np.ma.array([7], mask=[True]),
+        np.ma.array(7, mask=True),
+        np.ma.masked,
+    ],
+)
+def test_slider_index_rejects_masked_values(index):
+    """A masked index is missing, not its hidden fill value."""
+    with pytest.raises(ValueError, match="masked"):
+        _coerce_image_slider_index(index)
 
 
 def test_math_isnan_would_raise_on_a_string():
