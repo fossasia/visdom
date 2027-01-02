@@ -170,7 +170,14 @@ async def write_if_archived(
         and win not in env_jsons
         else win
     )
-    if not requested and key not in locks:
+    lock_keys = [key]
+    if lookup_key != win:
+        legacy_lock_key = (eid, lookup_key)
+        lock_keys = sorted(
+            (key, legacy_lock_key),
+            key=lambda item: (type(item[1]).__name__, repr(item[1])),
+        )
+    if not requested and all(lk not in locks for lk in lock_keys):
         current = _pane(handler, eid, lookup_key)
         if not (current and current.get("archive_history") is True) and not (
             not creating
@@ -185,7 +192,11 @@ async def write_if_archived(
     # different pane can progress while this one waits. Weak entries expire
     # once there is no holder or waiter.
     with hold_envs(handler, [eid]), watch_env_deletes(handler, eid) as watch:
-        async with locks.setdefault(key, asyncio.Lock()):
+        async with AsyncExitStack() as lock_stack:
+            for lk in lock_keys:
+                await lock_stack.enter_async_context(
+                    locks.setdefault(lk, asyncio.Lock())
+                )
             if watch.deleted:
                 raise HTTPError(409, reason="environment was deleted")
             env_jsons = handler.state.get(eid, {}).get("jsons", {})
@@ -206,7 +217,11 @@ async def write_if_archived(
                 if not opts.get("archive_history"):
                     if old and old.get("archive_history") is True:
                         pane = window(args)
-                        if lookup_key != pane["id"]:
+                        if (
+                            lookup_key != pane["id"]
+                            and lookup_key in env_jsons
+                            and pane["id"] not in env_jsons
+                        ):
                             existing = dict(env_jsons.pop(lookup_key))
                             if "i" not in existing:
                                 existing["i"] = (

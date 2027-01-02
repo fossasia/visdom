@@ -2078,6 +2078,148 @@ class TestArchivedHistoryNumericWinCompat(VisdomHTTPTestCase):
 
         asyncio.run(_run())
 
+    def test_post_legacy_int_migration_serializes_with_close_and_skips_missing_target(
+        self,
+    ):
+        """Migrating a legacy int key serializes on the legacy lock and never KeyErrors."""
+        import asyncio
+        import types
+        from visdom.server.handlers.web_handlers import PostHandler
+
+        eid = "archive_legacy_int_race"
+        self._app.state[eid] = {
+            "jsons": {
+                19: {
+                    "id": 19,
+                    "type": "plot",
+                    "archive_history": True,
+                    "history_id": "h19",
+                    "i": 3,
+                    "content": {"data": [], "layout": {}},
+                }
+            },
+            "reload": {},
+        }
+
+        async def _run():
+            handler = types.SimpleNamespace(
+                state=self._app.state,
+                storage=self._app.storage,
+                subs=self._app.subs,
+                sources=self._app.sources,
+                env_path=self._app.env_path,
+                history_locks=self._app.server_state.history_locks,
+                deleting_envs={},
+                env_delete_watches={},
+                storage_executor=None,
+                dirty_envs={},
+                mark_dirty=lambda _e: None,
+                write_text=lambda _t: None,
+            )
+            # 1) Legacy lock (eid, 19) blocks POST /events migration of 19 -> "19"
+            lock = asyncio.Lock()
+            await lock.acquire()
+            self._app.server_state.history_locks[(eid, 19)] = lock
+            post_task = asyncio.create_task(
+                PostHandler.dispatch(
+                    handler,
+                    {
+                        "eid": eid,
+                        "win": "19",
+                        "data": [{"type": "text", "content": "replaced"}],
+                    },
+                    eid,
+                    target_key=19,
+                )
+            )
+            await asyncio.sleep(0.05)
+            self.assertFalse(post_task.done())
+            # 2) Simulate CloseHandler removing 19 before PostHandler resumes
+            self._app.state[eid]["jsons"].pop(19)
+            lock.release()
+            await post_task
+            self.assertIn("19", self._app.state[eid]["jsons"])
+            self.assertNotIn(19, self._app.state[eid]["jsons"])
+
+        asyncio.run(_run())
+
+    def test_win_data_normalized_pane_without_index_replaced_by_events(self):
+        """Replacing an already-normalized /win_data pane missing 'i' succeeds."""
+        eid = "normalized_no_index"
+        resp_wd = self.post_json(
+            "/win_data",
+            {
+                "eid": eid,
+                "win": 77.0,
+                "data": json.dumps({"id": "77", "type": "text", "content": "imported"}),
+            },
+        )
+        self.assertEqual(resp_wd.code, 200)
+        self.assertNotIn("i", self.panes(eid)["77"])
+
+        resp_ev = self.post_json(
+            "/events",
+            {
+                "eid": eid,
+                "win": 77.0,
+                "data": [{"type": "text", "content": "replaced"}],
+            },
+        )
+        self.assertEqual(resp_ev.code, 200)
+        self.assertEqual(resp_ev.body.decode(), "77")
+        pane = self.panes(eid)["77"]
+        self.assertEqual(pane["content"], "replaced")
+        self.assertIsInstance(pane["i"], int)
+        self.assertEqual(
+            self.post_json("/win_exists", {"eid": eid, "win": 77.0}).body.decode(),
+            "true",
+        )
+
+    def test_win_data_whole_env_import_rejects_whitespace_keys(self):
+        """Whole-env import rejects whitespace-only keys before mutating state."""
+        eid = "whole_env_ws_keys"
+        for bad_key in ("   ", "\t\n"):
+            resp_bad = self.post_json(
+                "/win_data",
+                {
+                    "eid": eid,
+                    "win": None,
+                    "data": json.dumps(
+                        {bad_key: {"id": bad_key, "type": "text", "content": "bad"}}
+                    ),
+                },
+            )
+            self.assertEqual(resp_bad.code, 400, repr(bad_key))
+            self.assertNotIn(eid, self.get_envs())
+
+        # Valid empty string and regular keys succeed and round-trip cleanly.
+        resp_ok = self.post_json(
+            "/win_data",
+            {
+                "eid": eid,
+                "win": None,
+                "data": json.dumps(
+                    {
+                        "": {"id": "", "type": "text", "content": "blank-id"},
+                        "ok": {"id": "ok", "type": "text", "content": "valid"},
+                    }
+                ),
+            },
+        )
+        self.assertEqual(resp_ok.code, 200)
+        for key in ("", "ok"):
+            self.assertEqual(
+                self.post_json("/win_exists", {"eid": eid, "win": key}).body.decode(),
+                "true",
+            )
+            self.assertEqual(
+                self.post_json("/close", {"eid": eid, "win": key}).code, 200
+            )
+            self.assertEqual(
+                self.post_json("/win_exists", {"eid": eid, "win": key}).body.decode(),
+                "false",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

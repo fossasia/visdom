@@ -226,6 +226,21 @@ Requires `-enable_login`.
 11. `-internal_port` : A second port for the endpoints a gateway calls: `/_activity` and `/_metrics` to read, `/_evict` to close a workspace's sockets, `/_retire` to remove a workspace's environments older than a given number of days (a dry run unless asked otherwise), and `/_drop` to remove a whole workspace. They are not served at all without it, and never on the main port.
 12. `-internal_ssl_certfile` and `-internal_ssl_keyfile` : The certificate and key the internal port is served with. Both are required with `-internal_port`, which never answers plain HTTP. A self-signed certificate is enough when the caller pins it, for example with `openssl req -x509 -newkey rsa:3072 -nodes -days 730 -subj "/CN=visdom-internal" -keyout internal.key -out internal.crt`.
 13. `-max_poll_queue_bytes` and `-max_poll_queue_messages` set per-session limits on pending HTTP polling messages. Both default to 0 (unlimited). Exceeding either limit closes that session and clears its queue. Allow enough room for the initial dashboard load, including its largest pane. WebSockets are unaffected.
+14. `-use_frontend_client_polling` : Have the browser use HTTP polling instead of WebSockets.
+
+Frontend polling reads one message batch at a time to preserve update order.
+While a batch is pending, a heartbeat every 5 seconds keeps the session alive
+without consuming queued messages. The server retains the current numbered batch
+until the browser asks for the next one. If a query exceeds 60 seconds, the
+browser aborts that request and retries the same batch on the same session,
+doubling the deadline on each retry to allow slow transfers to finish.
+A heartbeat has a 10-second deadline. A successful send queues an
+immediate follow-up query if a batch is already being read. Initial setup has a
+30-second deadline, and send requests have a 60-second deadline, also covering
+headers and body. Timed-out sends are never retried automatically: the server
+may already have carried out the command even if its response was lost.
+Heartbeats keep their cadence while earlier heartbeat bodies are transferring,
+with at most two outstanding.
 
 The internal port only answers signed requests, except that `/_metrics` also answers a metrics token. Set the keys in the environment, comma separated so one can be replaced while the old one still works:
 
@@ -682,6 +697,39 @@ Fits inside a search or cross-validation share one window, where the latest fit 
 
 **Note:** one logger is active at a time. Calling `autolog()` again for a different env moves logging there and warns; the previous env keeps the windows it already has. Import `cross_validate` after `autolog()` — importing it first binds the original function, and every fold then opens its own window instead of sharing one per metric.
 
+### Hugging Face Transformers
+
+**Requirements:** `pip install visdom torch transformers accelerate`
+
+`visdom.loggers.VisdomCallback` implements the `transformers` `TrainerCallback` protocol, so it works with `Trainer` and with trainers built on it, such as TRL's:
+
+```python
+import visdom
+from transformers import Trainer
+from visdom.loggers import VisdomCallback
+
+viz = visdom.Visdom()
+callback = VisdomCallback(viz, env="finetune")
+
+trainer = Trainer(model=model, args=args, train_dataset=train_ds,
+                  eval_dataset=eval_ds, callbacks=[callback])
+trainer.train()
+```
+
+By default the callback plots numeric metrics against the global step and saves the environment when training ends. The `loss`, `eval_loss` and `test_loss` metrics share one window with separate traces. The same rule applies to other metrics with `eval_` or `test_` prefixes. Use `logging_steps` and `eval_strategy` in `TrainingArguments` to control how often the Trainer logs.
+
+To enable [experiment tracking](#vissearch_experiments), pass `params={}` or add your own fields with `params={"dataset": "imdb"}`. This records the training arguments, scalar fields of `model.config` and metrics, including the final summary that is omitted from plots. **Check for secrets before opting in.** Transformers masks values for argument names ending in `_token`, but a custom `api_key`, a password in a checkpoint URL or secrets in the model config or `params` can be stored in plain text.
+
+If omitted, `viz` defaults to a new `visdom.Visdom()` client. The first run uses `env`, then falls back to the client's non-`main` environment or a timestamp with a random suffix. Each later tracked `train()` on the same callback gets a fresh environment, including each hyperparameter search trial. An explicit name becomes the prefix for later runs. Use `callback.env` to find the current one.
+
+Use a new environment for each tracked run. Online, the callback checks for saved experiments and for environments already on the server. Even an apparently empty environment can hold an experiment in memory. If the name is taken or either check fails, the callback warns and continues plotting without recording or finishing an experiment. Pass a new name to `VisdomCallback` because `Visdom(env=...)` creates its environment when it connects. Give concurrent jobs distinct names. The check does not reserve them.
+
+Offline clients skip both checks without warning. The standard `log_to_filename` log contains plot events only. If you capture and replay experiment requests, choose an environment with no experiment on the replay server for each run, even when replaying runs one after another.
+
+Only the main process logs. Each request runs synchronously on the training thread. Visdom failures produce warnings. Finishing an experiment and saving the environment are best-effort. If training raises or the finish request fails, the experiment can stay `running`. Evaluations after training update only the plots.
+
+See `example/train_transformers_example.py` for a full working example.
+
 ### TensorFlow / Keras
 
 **Requirements:** `pip install visdom tensorflow` (or `pip install visdom keras`)
@@ -923,7 +971,7 @@ img = img.permute(2, 0, 1)     # PyTorch
 
 The following `opts` are supported:
 
-- `jpgquality`: JPG quality (`number` 0-100). If defined image will be saved as JPG to reduce file size. If not defined image will be saved as PNG.
+- `jpgquality`: JPEG quality (whole number from 0 to 100). If omitted, the image is encoded as PNG.
 - `compresslevel`: PNG compression level (`integer` 0-9; default = `6`). Lower is faster and larger, `0` stores the image uncompressed. Ignored when `jpgquality` selects JPEG.
 - `caption`: Caption for the image
 - `store_history`: Keep all images stored to the same window and attach a slider to the bottom that will let you select the image to view. You must always provide this opt when sending new images to an image with history.
@@ -965,7 +1013,7 @@ The following `opts` are supported:
 - `alpha`: blend strength (`float` in `[0, 1]`; default = `0.5`). Higher values make the heatmap more visible.
 - `colormap`: matplotlib colormap name (`string`; default = `'jet'`). Falls back to a blue-red gradient if matplotlib is not installed.
 - `caption`: caption for the image pane
-- `jpgquality`: JPG quality (`number` 0-100). If set, the result is encoded as JPEG. Otherwise PNG.
+- `jpgquality`: JPEG quality (whole number from 0 to 100). If omitted, the result is encoded as PNG.
 - `compresslevel`: PNG compression level (`integer` 0-9; default = `6`). Lower is faster and larger, `0` stores the image uncompressed. Ignored when `jpgquality` selects JPEG.
 - `normalize`: normalize the image to `[0, 1]` before blending (`boolean`; default = `False`)
 
@@ -979,8 +1027,8 @@ This function draws a list of `images`. It takes an input `B x C x H x W` tensor
 The following arguments and `opts` are supported:
 
 - `nrow`: Number of images in a row
-- `padding`: Padding around the image, equal padding around all 4 sides
-- `opts.jpgquality`: JPG quality (`number` 0-100). If defined image will be saved as JPG to reduce file size. If not defined image will be saved as PNG.
+- `padding`: Padding around each image in the grid, equal on all 4 sides (non-negative integer index, default = `2`; invalid values raise `ValueError`, including for single images)
+- `opts.jpgquality`: JPEG quality (whole number from 0 to 100). If omitted, the image is encoded as PNG.
 - `opts.compresslevel`: PNG compression level (`integer` 0-9; default = `6`). Lower is faster and larger, `0` stores the image uncompressed. Ignored when `jpgquality` selects JPEG.
 - `opts.caption`: Caption for the image
 
@@ -1223,7 +1271,7 @@ This function draws a 2D or 3D scatter plot. It takes as input an `Nx2` or
 `Nx3` tensor `X` that specifies the locations of the `N` points in the
 scatter plot. An optional `N` tensor `Y` containing discrete labels that
 range between `1` and `K` can be specified as well -- the labels will be
-reflected in the colors of the markers.
+reflected in the colors of the markers. Dates in `X` are drawn on a date axis, and times with a time zone are shown in UTC.
 
 `update` can be used to efficiently update the data of an existing plot. Use `'append'` to append data, `'replace'` to use new data, or `'remove'` to remove the trace specified by `name`.
 Using `update='append'` will create a plot if it doesn't exist and append to the existing plot otherwise.
@@ -1277,6 +1325,7 @@ to plot. It also takes an optional `X` tensor that specifies the
 corresponding x-axis values; `X` can be an `N` tensor (in which case all
 lines will share the same x-axis values) or have the same size as `Y`.
 An `N x 1` column vector is accepted wherever an `N` tensor is, for `X`, `Y` and `Z`.
+Dates (`datetime64`, `datetime` or `date` values) are drawn on a date axis, and times with a time zone are shown in UTC.
 
 `update` can be used to efficiently update the data of an existing plot. Use 'append' to append data, 'replace' to use new data, or 'remove' to remove the trace specified by `name`. If updating a single trace, use `name` to specify the name of the trace to be updated. Update data that is all NaN is ignored (can be used for masking update).
 
@@ -1393,7 +1442,7 @@ This function draws a stem plot. It takes as input an `N` or `NxM` tensor
 `X` that specifies the values of the `N` points in the `M` time series.
 An optional `N` or `NxM` tensor `Y` containing timestamps can be specified
 as well; if `Y` is an `N` tensor then all `M` time series are assumed to
-have the same timestamps.
+have the same timestamps. Timestamps can be numbers or dates, and times with a time zone are shown in UTC.
 
 The following `opts` are supported:
 
@@ -1644,7 +1693,7 @@ This is the image of the output:
 This function draws a graph, in which the nodes and edges are taken from a 2-D matrix of size [,2] where each row contains a source and destination node value. The numeric value used to define nodes should be strictly between (0 to n-1), where n is the number of nodes.
 
 There are two optional arguments :
-- `edgeLabels` : list of custom edge labels. If not provided each edge gets a label, "source-destination", eg "1-2", size should be equal to size of input "edges". Optional.
+- `edgeLabels` : list of custom edge labels. If not provided, each edge gets a label, "source-destination", e.g. "1-2". The size can be equal to either the number of input edges or the number of unique links. When duplicate edges are collapsed, the first occurrence's label is used. Labels are accessed using `edgeLabels[i]`; dictionaries must use integer keys matching these positions, while pandas Series use integer index labels. Optional.
 - `nodeLabels` : list of custom node labels. If not provided each node gets a label same as the numeric value defined in the "edges". size should be equal to number of nodes present. Optional.
 
 The following opts are supported:
@@ -1948,6 +1997,66 @@ convenience `pip install visdom[notebook]` installs it alongside visdom.
 ### Experiments
 
 Attach experiment metadata — hyper-parameters, metric observations and tags — to an environment, then search and compare runs across your server. Metadata is stored under the environment's `experiment` key and persisted through the server's data store, so a server started without a persistence path (`env_path=None`) has nothing to store, search or compare. Each function returns the server's reply decoded as a dict.
+
+#### Read a page of experiment data
+
+Send `{"view":"summary"}` to `POST /experiments/search` or `POST /env_state`
+to list runs or environments. Add `env_ids` to a summary request to
+`POST /experiments/compare` to read one run or compare up to ten.
+Use `POST /experiments/history` for a page of samples from one metric.
+Pass the returned `next_offset` as `offset` to read the next page.
+The [HTTP API specification](openapi.yaml) lists the fields and limits.
+
+#### Read experiments over MCP
+
+Install the optional command from this checkout with `python -m pip install -e '.[mcp]'`.
+Start a Visdom server from the same version. In your MCP client's configuration,
+add a stdio server with the following command and environment.
+
+```json
+{
+  "mcpServers": {
+    "visdom": {
+      "command": "visdom-mcp",
+      "env": {"VISDOM_MCP_URL": "http://localhost:8097"}
+    }
+  }
+}
+```
+
+Use the full path to the installed command if the client uses a different
+Python environment. The default URL is `http://localhost:8097`. A local server
+without login needs no credentials. Only loopback addresses allow this mode.
+Local connections bypass environment proxies. Hosted connections respect the
+configured proxies. Treat text in run metadata and windows as untrusted data.
+
+For a hosted deployment running this version, set `VISDOM_MCP_URL` to its
+HTTPS base URL (for example, `https://visdom.dev/vis/`), `VISDOM_WORKSPACE`
+to the workspace slug and `VISDOM_API_KEY` through the client's secret settings.
+Each connection reads one configured workspace.
+
+MCP cannot sign in to password-protected standalone servers. Leave
+`VISDOM_USERNAME` and `VISDOM_PASSWORD` unset in the MCP process. The browser
+and regular Python client still support password login.
+
+- `search_runs` finds tracked runs by query, including tags and latest metrics.
+- `get_run` returns settings, tags, status and the latest samples.
+- `get_metric_history` pages through a metric's recorded values, steps and times.
+- `compare_runs` accepts 1–10 distinct run IDs. One ID returns details under
+  `run`, while multiple IDs return comparison sections. For example, use `metric="loss"`,
+  `statistic="min"` and `order="ascending"` to find the lowest recorded loss.
+  Use `statistic="last"` to rank by the final logged sample.
+- `list_environments` and `inspect_environment` also read plot-only dashboards.
+  Pass the exact `win` string from the listing as `window_id` and select a trace
+  index to page through its x/y coordinates. If a numeric ID such as `19` and
+  the text ID `"19"` coexist, the numeric one gets a `#` prefix until unique.
+
+List and history calls return `next_offset` when another page is available.
+Each search page reads the current workspace. If runs are added, removed or
+reordered between pages, a run can appear twice or be skipped.
+The first call checks server compatibility. Each hosted result confirms the
+workspace that served it. Tool discovery and idle connections generate no
+Visdom requests.
 
 #### vis.experiment
 
