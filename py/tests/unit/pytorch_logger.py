@@ -14,6 +14,7 @@ a mocked viz -- no model, optimizer or training loop is needed. ``viz.line``
 returns a fresh handle per call so window bookkeeping can be asserted.
 """
 
+import datetime
 import os
 import sys
 import tempfile
@@ -43,6 +44,28 @@ class TestInit(unittest.TestCase):
 
     def test_explicit_env_is_kept(self):
         self.assertEqual(VisdomLogger(Mock(), env="my_run").env, "my_run")
+
+    def test_explicit_env_is_kept_with_params(self):
+        self.assertEqual(
+            VisdomLogger(Mock(), env="my_run", params={"lr": 0.01}).env, "my_run"
+        )
+
+    def test_plot_only_logger_keeps_timestamp_name(self):
+        with patch("visdom.pytorch.datetime") as clock:
+            clock.datetime.now.return_value = datetime.datetime(2026, 1, 2, 3, 4, 5)
+            logger = VisdomLogger(Mock())
+        self.assertEqual(logger.env, "run_20260102_030405")
+
+    def test_tracked_loggers_created_in_the_same_second_get_distinct_envs(self):
+        with patch("visdom.pytorch.datetime") as clock:
+            clock.datetime.now.return_value = datetime.datetime(2026, 1, 2, 3, 4, 5)
+            for params in ({}, {"lr": 0.01}):
+                with self.subTest(params=params):
+                    first = VisdomLogger(Mock(), params=params)
+                    second = VisdomLogger(Mock(), params=params)
+                    self.assertTrue(first.env.startswith("run_20260102_030405_"))
+                    self.assertTrue(second.env.startswith("run_20260102_030405_"))
+                    self.assertNotEqual(first.env, second.env)
 
     def test_log_every_coerced_to_int(self):
         self.assertEqual(VisdomLogger(Mock(), log_every="3").log_every, 3)
