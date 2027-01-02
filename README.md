@@ -735,6 +735,20 @@ See `example/train_transformers_example.py` for a full working example.
 
 `visdom.loggers.VisdomKerasLogger` implements Keras's `Callback` protocol, plotting train/val metrics to Visdom after every epoch.
 
+To inspect a snapshot of a built Keras layer's weights as a histogram:
+
+```python
+from visdom.loggers.keras_weights import plot_keras_weights
+
+plot_keras_weights(viz, model, "dense", weight_index=0, win="dense_weights")
+```
+
+`weight_index` follows `layer.get_weights()` order (typically kernel, then
+bias); using the same window replaces the previous snapshot. This is an
+explicit snapshot, not automatic epoch logging. Keras copies the layer's
+weight arrays to host memory, and empty or non-finite arrays are rejected.
+See [`example/keras_weight_histogram.py`](example/keras_weight_histogram.py).
+
 ```python
 from tensorflow import keras
 from tensorflow.keras import layers
