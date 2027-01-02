@@ -121,6 +121,122 @@ class TestRestoreRunReplaysIntoTheApplication(RestoreRunCase):
         points = json.loads(page.body)["points"]
         assert [(p["x"], p["y"]) for p in points] == list(zip(xs, ys))
 
+    def test_replacement_published_before_a_save_failure_is_saved_again(self):
+        opts = {"max_points": 2, "archive_history": True}
+        create = window_args([plot_data(x=[9], y=[90])], win="loss", opts=opts)
+        path = self.write_run("replace", [{"endpoint": "events", "msg": create}])
+        storage = self._app.storage
+        save = storage.save_env
+        for persistent in (False, True):
+            with self.subTest(persistent=persistent):
+                eid = "persistent" if persistent else "transient"
+                self.create_window(
+                    [plot_data(x=[1], y=[10])], eid=eid, win="loss", opts=opts
+                )
+                self.save([eid])
+                attempts = 0
+
+                def flaky(*args):
+                    nonlocal attempts
+                    attempts += 1
+                    if attempts == 1 or persistent:
+                        raise OSError("disk full")
+                    return save(*args)
+
+                with patch.object(storage, "save_env", side_effect=flaky):
+                    response = self.post_json(
+                        "/restore_run", {"path": path, "eid": eid}
+                    )
+                assert attempts == 2
+                assert response.code == (500 if persistent else 200)
+                result = json.loads(response.body)
+                assert (result["replayed"], result["failed"]) == (0, 1)
+                assert bool(result["warning"]) == persistent
+                assert self.panes(eid)["loss"]["content"]["data"][0]["x"] == [9]
+                disk = storage.load_env(eid)["jsons"]["loss"]
+                assert disk["content"]["data"][0]["x"] == ([1] if persistent else [9])
+
+    def test_retry_only_saves_and_never_repeats_archived_appends(self):
+        self.create_window(
+            [plot_data(x=[1], y=[10])],
+            win="loss",
+            opts={"max_points": 5, "archive_history": True},
+        )
+        append = window_args([plot_data(x=[2], y=[20])], win="loss")
+        append["append"] = True
+        calls = [
+            {"endpoint": "update", "msg": append},
+            {"endpoint": "update", "msg": dict(append, append=False)},
+        ]
+        path = self.write_run("append", calls)
+        request = {"path": path, "eid": "main"}
+        with patch.object(
+            self._app.storage, "save_env", side_effect=ValueError("bad snapshot")
+        ):
+            response = self.post_json("/restore_run", request)
+        assert response.code == 500
+        result = json.loads(response.body)
+        assert result["failed"] == result["replayed"] == 1
+        assert "call 1" in result["errors"][0]
+        assert "could not be saved" in result["warning"]
+        retry = dict(request, retry_token=result["retry_token"])
+        for invalid in (dict(retry, eid="other"), dict(retry, retry_token="bad")):
+            assert self.post_json("/restore_run", invalid).code == 409
+        with patch.object(self._app.storage, "save_env", return_value=False):
+            response = self.post_json("/restore_run", retry)
+            assert response.code == 500
+            assert json.loads(response.body)["retry_token"] == retry["retry_token"]
+        response = self.post_json("/restore_run", retry)
+        assert response.code == 200
+        saved = json.loads(response.body)
+        assert saved["errors"] == result["errors"]
+        assert saved["warning"] is None
+        assert self.post_json("/restore_run", retry).code == 409
+
+        def samples():
+            page = self.post_json(
+                "/win_data", {"eid": "main", "win": "loss", "history": {}}
+            )
+            return [p["x"] for p in json.loads(page.body)["points"]]
+
+        assert samples() == [1, 2]
+        assert self.post_json("/restore_run", request).code == 200
+        assert samples() == [1, 2, 2]
+
+    def test_save_retry_rejects_a_replaced_pane(self):
+        path = self.write_run(
+            "stale", [{"endpoint": "events", "msg": window_args(win="loss")}]
+        )
+        request = {"path": path, "eid": "main"}
+        with patch.object(self._app.storage, "save_env", return_value=False):
+            response = self.post_json("/restore_run", request)
+        assert response.code == 500
+        request["retry_token"] = json.loads(response.body)["retry_token"]
+        self.create_text_window(win="loss", content="new run")
+        assert self.post_json("/restore_run", request).code == 409
+        assert self.panes("main")["loss"]["content"] == "new run"
+
+    def test_failed_archive_creation_returns_summary_without_saving(self):
+        create = window_args(
+            win="loss", opts={"max_points": 2, "archive_history": True}
+        )
+        path = self.write_run("rolling", [{"endpoint": "events", "msg": create}])
+        for eid in ("new", "main"):
+            with self.subTest(eid=eid), patch(
+                "visdom.server.scalar_history._append", side_effect=OSError("disk full")
+            ), patch.object(
+                tracking_restore_handler,
+                "save_env_off_loop",
+                side_effect=OSError("disk full"),
+            ) as save:
+                response = self.post_json("/restore_run", {"path": path, "eid": eid})
+                assert response.code == 200
+                result = json.loads(response.body)
+                assert result["failed"] == 1 and result["replayed"] == 0
+                assert "loss" in result["errors"][0]
+                save.assert_not_called()
+        assert "new" not in self._app.state
+
     def test_restore_reports_a_failed_archive_write_and_continues(self):
         create = window_args(
             win="loss", opts={"max_points": 2, "archive_history": True}
@@ -141,6 +257,21 @@ class TestRestoreRunReplaysIntoTheApplication(RestoreRunCase):
         assert result["replayed"] == 1 and result["failed"] == 1
         assert "loss" in result["errors"][0]
         assert set(self.panes("restored")) == {"ok"}
+
+        with patch(
+            "visdom.server.scalar_history._append", side_effect=OSError("disk full")
+        ), patch.object(
+            tracking_restore_handler,
+            "save_env_off_loop",
+            side_effect=OSError("disk full"),
+        ):
+            response = self.post_json("/restore_run", {"path": path, "eid": "unsaved"})
+        assert response.code == 500
+        result = json.loads(response.body)
+        assert result["replayed"] == 1 and result["failed"] == 1
+        assert "loss" in result["errors"][0]
+        assert "could not be saved" in result["warning"]
+        assert set(self.panes("unsaved")) == {"ok"}
 
     def test_a_create_and_an_append_replay_into_a_fresh_env(self):
         calls = [

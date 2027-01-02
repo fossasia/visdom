@@ -1904,6 +1904,18 @@ Returns a dict: `run_id`, `name`, `status`, `eid` (the env replayed into), `tota
 
 Also available as `POST /restore_run` (body: `{"path": ..., "eid": ..., "delay": ...}`, `path` resolved under the `VISDOM_TRACKING_DIR` environment variable, defaulting to `visdom_runs`), so a run can be replayed directly into a running server without a Python client in between. Refused (`403`) in `-readonly` mode, and subject to the same per-workspace storage limits as any other write.
 
+If the final save fails, `POST /restore_run` returns HTTP 500 with the replay
+counts, a warning and zero-based call numbers in the error messages. Some
+updates may already be visible. If the response includes a `retry_token`,
+resend the same request with that token to retry **only the save**. Sending
+the request without a token starts a new replay and can repeat appends.
+
+Retry tokens are local to the running server and workspace. The server keeps
+up to 16 pending summaries per workspace, each at most 64 KiB. A successful
+save retry consumes the token. A stale or invalid token returns HTTP 409
+without replaying calls. If no token is available, inspect the live plots
+before replaying the run.
+
 #### vis.show
 
 Embeds the dashboard in a notebook cell, so the plots show up next to the code

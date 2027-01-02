@@ -102,6 +102,92 @@ def test_read_and_count_missing_window_return_empty(tmp_path):
     assert store.count("main", "missing") == 0
 
 
+@pytest.mark.parametrize("failure", ["interrupted", "short", "close"])
+def test_failed_batch_can_be_retried_without_duplicate_points(tmp_path, failure):
+    store = ScalarHistoryStore(tmp_path)
+    store.append("main", "loss", "", [1], [10])
+    path = Path(store._window_path("main", "loss"))
+    original = path.read_bytes()
+    with path.open("a+b", buffering=0) as handle:
+        write, close = handle.write, handle.close
+
+        def interrupted(data):
+            # One complete record and the start of the next reached disk.
+            count = write(data[: data.index(b"\n") + 2])
+            if failure == "short":
+                return count
+            raise OSError("disk full")
+
+        def failed_close():
+            close()
+            raise OSError("delayed write error")
+
+        def open_archive(*args, **kwargs):
+            return open(*args, **kwargs) if handle.closed else handle
+
+        fault = (
+            patch.object(handle, "close", failed_close)
+            if failure == "close"
+            else patch.object(handle, "write", interrupted)
+        )
+        with fault, patch(
+            "visdom.server.history_store.open", open_archive
+        ), pytest.raises(OSError):
+            store.append("main", "loss", "", [2, 3], [20, 30])
+
+    assert path.read_bytes() == original
+    store.append("main", "loss", "", [2, 3], [20, 30])
+    assert [p["x"] for p in store.read("main", "loss")] == [1, 2, 3]
+
+
+def test_other_writer_appends_after_rollback(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = ScalarHistoryStore(tmp_path)
+    other = ScalarHistoryStore(tmp_path)
+    store.append("main", "loss", "", [1], [10])
+    path = store._window_path("main", "loss")
+    started = threading.Event()
+
+    def append_other():
+        started.set()
+        other.append("main", "loss", "", [3], [30])
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+
+        def fail_after_write(*args):
+            nonlocal writer
+            writer = pool.submit(append_other)
+            assert started.wait(5)
+            with pytest.raises(TimeoutError):
+                writer.result(timeout=0.2)
+            raise OSError("failed before close")
+
+        writer = None
+        with patch.object(store._index(path), "appended", fail_after_write):
+            with pytest.raises(OSError, match="failed before close"):
+                store.append("main", "loss", "", [2], [20])
+        writer.result(timeout=5)
+    assert [p["x"] for p in store.read("main", "loss")] == [1, 3]
+
+
+def test_rollback_does_not_truncate_a_replacement_archive(tmp_path):
+    store = ScalarHistoryStore(tmp_path)
+    store.append("main", "loss", "", [1], [10])
+    path = Path(store._window_path("main", "loss"))
+    replacement = path.with_suffix(".new")
+    replacement.write_bytes(path.read_bytes() * 2)
+
+    def replace_on_flush(*args):
+        replacement.replace(path)
+        raise OSError("archive replaced")
+
+    with patch.object(store._index(str(path)), "appended", replace_on_flush):
+        with pytest.raises(OSError, match="archive replaced"):
+            store.append("main", "loss", "", [2], [20])
+    assert store.count("main", "loss") == 2
+
+
 def test_append_validates_lengths_and_scalar_types(tmp_path):
     store = ScalarHistoryStore(tmp_path)
 

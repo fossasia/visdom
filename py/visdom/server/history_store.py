@@ -12,12 +12,14 @@ Each ``(eid, win_id)`` pair maps to a single JSONL file inside
 """
 
 import hashlib
+import io
 import json
 import math
 import os
 import shutil
 import threading
 from collections import deque
+from contextlib import contextmanager
 from functools import lru_cache
 
 
@@ -42,6 +44,24 @@ def _hash_key(value):
 def _check_not_symlink(path, label):
     if os.path.islink(path):
         raise ValueError(f"Refusing to follow symlink for {label}")
+
+
+@contextmanager
+def _locked_archive(path):
+    """Keep the writer lock through close and any rollback on the same inode."""
+    with io.FileIO(path, "a+") as guard:
+        if os.name == "nt":
+            import msvcrt
+
+            # Lock one byte beyond the data, leaving normal reads unaffected.
+            guard.seek(1 << 40)
+            msvcrt.locking(guard.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(guard, fcntl.LOCK_EX)
+        # Closing the guard releases the lock, including on an exception.
+        yield guard
 
 
 def _stamp(handle):
@@ -90,8 +110,8 @@ class _PageIndex:
 class ScalarHistoryStore:
     """Append-only JSONL archive for scalar plot points.
 
-    The lock protects only this instance. Share one instance per root across
-    threads, or serialize access externally across instances and processes.
+    Appends lock the archive across writers. Share one instance per root for
+    reads and deletes, or coordinate those operations externally.
     """
 
     def __init__(self, root_dir):
@@ -175,8 +195,8 @@ class ScalarHistoryStore:
     def append(self, eid, win_id, trace_name, xs, ys):
         """Append scalar ``(x, y)`` pairs for *trace_name* and return the count written.
 
-        Writes are not atomic. If an I/O error interrupts a batch, complete
-        records may remain readable. Retrying the whole batch can duplicate them.
+        Roll back a failed write before releasing the lock so a retry does
+        not repeat the prefix of a batch. This does not cover process crashes.
         """
         if len(xs) != len(ys):
             raise ValueError("xs and ys must have the same length")
@@ -197,19 +217,35 @@ class ScalarHistoryStore:
         with self._lock:
             path = self._window_path(eid, win_id)
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            # Keep damaged bytes intact. A missing newline must never join
-            # the next batch to a torn write or to a valid final record.
-            with open(path, "a+b") as handle:
-                index = self._index(path)
-                index.check(handle)
-                handle.seek(0, os.SEEK_END)
-                if handle.tell():
-                    handle.seek(-1, os.SEEK_END)
-                    if handle.read(1) != b"\n":
-                        handle.write(b"\n")
-                start = handle.tell()
-                handle.write((os.linesep.join(lines) + os.linesep).encode("utf-8"))
-                index.appended(handle, start, lines)
+            with _locked_archive(path) as guard:
+                original_size = None
+                try:
+                    with open(path, "a+b", buffering=0) as handle:
+                        index = self._index(path)
+                        index.check(handle)
+                        if _stamp(guard)[:2] != index.stamp[:2]:
+                            raise OSError(
+                                "Archive replaced while acquiring writer lock"
+                            )
+                        # Don't join the next batch to a torn or unterminated line.
+                        original_size = handle.seek(0, os.SEEK_END)
+                        separator = b""
+                        if original_size:
+                            handle.seek(-1, os.SEEK_END)
+                            if handle.read(1) != b"\n":
+                                separator = b"\n"
+                        batch = separator + (
+                            os.linesep.join(lines) + os.linesep
+                        ).encode("utf-8")
+                        if handle.write(batch) != len(batch):
+                            raise OSError("Incomplete scalar history write")
+                        index.appended(handle, original_size + len(separator), lines)
+                except OSError:
+                    # The guard still owns the original file even if the
+                    # path was replaced or closing the writer failed.
+                    if original_size is not None:
+                        guard.truncate(original_size)
+                    raise
         return len(lines)
 
     def read(self, eid, win_id, trace_name=None, offset=0, limit=None):
