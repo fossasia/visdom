@@ -25,6 +25,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import quote
 
+from visdom import _without_userinfo
 from visdom.experiments.tags import MAX_TAGS_PER_ENV, normalize_tags
 from visdom.utils.server_utils import escape_eid
 
@@ -205,7 +206,7 @@ class OptunaCallback:
 
     def _trial_url(self, trial: Any, study: Any) -> str:
         root = "{}:{}{}".format(
-            self.viz.server,
+            _without_userinfo(str(self.viz.server)),
             self.viz.port,
             self.viz.base_url,
         ).rstrip("/")
