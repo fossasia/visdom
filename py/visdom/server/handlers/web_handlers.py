@@ -966,7 +966,7 @@ class UpdateHandler(BaseHandler):
         # Update text in window, separated by a line break
         if p["type"] == "text":
             p["content"] += "<br>" + args["data"][0]["content"]
-            lines = p["content"].split("<br>")
+            lines = p["content"].rsplit("<br>", max_text_lines)
             if len(lines) > max_text_lines:
                 p["content"] = "<br>".join(lines[-max_text_lines:])
             return p
