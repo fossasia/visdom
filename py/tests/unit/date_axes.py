@@ -120,6 +120,15 @@ def test_dual_axis_lines_uses_the_same_dates_for_both_traces(
     assert first["x"] == second["x"] == expected
 
 
+def test_dual_axis_lines_keeps_gaps_when_the_only_date_is_masked(capture_send):
+    times = np.ma.array([datetime.date(2026, 1, 1), None], mask=[True, False])
+    sent = _sent(capture_send, lambda v: v.dual_axis_lines(X=times, Y1=Y[:2], Y2=Y[1:]))
+
+    first, second = sent["data"]
+    assert first["x"] == second["x"] == [None, None]
+    assert "xaxis" not in sent["layout"]
+
+
 def test_appended_times_are_sent_in_utc(capture_send):
     (trace,) = _traces(
         capture_send,

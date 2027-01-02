@@ -7025,8 +7025,9 @@ class Visdom(object):
         elif hasattr(X, "dtype") and np.issubdtype(X.dtype, np.character):
             X = X.astype(str).tolist()
             inferred_xtype = "category"
-        elif len(X) == 0:
-            X = []
+        elif len(X) == 0 or (hidden.any() and all(val is None for val in X)):
+            # Only gaps remain. Don't infer an axis type from masked values.
+            X = X.tolist()
         elif all(
             val is None or isinstance(val, (datetime.date, np.datetime64)) for val in X
         ) and any(val is not None for val in X):
