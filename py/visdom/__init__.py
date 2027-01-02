@@ -3969,15 +3969,17 @@ class Visdom(object):
         rescaled via min-max normalization before blending, except for
         nonconstant maps within rounding error of 1. NaN maps to 0;
         infinite values are clamped to the [0, 1] boundary. The two are
-        blended in Python and sent as a single image, so no frontend changes
-        are required.
+        blended in Python and sent as a single image. After conversion to
+        8-bit pixels, blending changes only the color channels; RGBA images
+        retain their alpha channel and are always encoded as PNG.
 
         The following `opts` are supported:
 
         - `opts.alpha`:    heatmap blend strength (`float` in [0, 1]; default = 0.5)
         - `opts.colormap`: matplotlib colormap name (`string`; default = `'jet'`)
         - `opts.caption`:  caption below the image (`string`; optional)
-        - `opts.jpgquality`: JPEG quality (whole number from 0 to 100; default = PNG)
+        - `opts.jpgquality`: JPEG quality (whole number from 0 to 100; default = PNG).
+          RGBA images ignore this option.
         - `opts.compresslevel`: PNG compression level (`integer` in [0, 9]; default = `6`)
         - `opts.normalize`: min-max scale the base image (`boolean`; default = `False`)
         """
@@ -4013,6 +4015,7 @@ class Visdom(object):
             img = np.nan_to_num(img, nan=0.0, posinf=255.0, neginf=0.0)
             img = np.uint8(np.clip(img, 0, 255))
 
+        img_alpha = None
         if img.ndim == 2:
             H, W = img.shape
             img_rgb = np.stack([img, img, img], axis=-1)
@@ -4024,7 +4027,8 @@ class Visdom(object):
             elif nchannels == 3:
                 img_rgb = np.transpose(img, (1, 2, 0))
             elif nchannels == 4:
-                img_rgb = np.transpose(img, (1, 2, 0))[:, :, :3]
+                rgba = img.transpose(1, 2, 0)
+                img_rgb, img_alpha = rgba[..., :3], rgba[..., 3:]
             else:
                 raise ValueError(
                     "img must have 1, 3, or 4 channels; got {}".format(nchannels)
@@ -4095,12 +4099,14 @@ class Visdom(object):
             .astype(np.uint8)
         )
 
-        im = Image.fromarray(blended, mode="RGB")
+        if img_alpha is not None:
+            blended = np.concatenate((blended, img_alpha), axis=-1)
+        im = Image.fromarray(blended)
         buf = BytesIO()
         image_type = "png"
         imsave_args = {}
         jpgquality = opts.get("jpgquality")
-        if jpgquality is not None:
+        if jpgquality is not None and img_alpha is None:
             image_type = "jpeg"
             imsave_args["quality"] = jpgquality
         elif opts.get("compresslevel") is not None:

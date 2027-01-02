@@ -47,7 +47,7 @@ def test_normalize_extreme_finite_range(
         [[0, 127, 255, 255] if nonfinite else [0, 127, 255]], dtype=np.uint8
     )
     if method == "image_heatmap" or channels in (3, 4):
-        count = 3 if method == "image_heatmap" else channels
+        count = 4 if channels == 4 else 3
         expected = np.repeat(expected[..., None], count, axis=-1)
     np.testing.assert_array_equal(actual, expected)
     np.testing.assert_array_equal(img, original)

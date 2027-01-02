@@ -1007,12 +1007,14 @@ viz.image_heatmap(img, heatmap, opts=dict(title="Saliency", alpha=0.6, colormap=
 
 Any attribution method that produces an `HxW` numpy array works — gradient saliency, GradCAM, SHAP, or a hand-computed attention map.
 
+For an RGBA base image, the heatmap blends into the color channels and preserves the alpha channel after conversion to 8-bit pixels. RGBA results are always encoded as PNG.
+
 The following `opts` are supported:
 
 - `alpha`: blend strength (`float` in `[0, 1]`; default = `0.5`). Higher values make the heatmap more visible.
 - `colormap`: matplotlib colormap name (`string`; default = `'jet'`). Falls back to a blue-red gradient if matplotlib is not installed.
 - `caption`: caption for the image pane
-- `jpgquality`: JPEG quality (whole number from 0 to 100). If omitted, the result is encoded as PNG.
+- `jpgquality`: JPEG quality (whole number from 0 to 100). If omitted or the input is RGBA, the result is encoded as PNG.
 - `compresslevel`: PNG compression level (`integer` 0-9; default = `6`). Lower is faster and larger, `0` stores the image uncompressed. Ignored when `jpgquality` selects JPEG.
 - `normalize`: normalize the image to `[0, 1]` before blending (`boolean`; default = `False`)
 
