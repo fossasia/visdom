@@ -275,6 +275,11 @@ var NetworkPane = function (props) {
     );
     const linkPath = (d) => {
       const { source, target } = d;
+      if (source === target) {
+        const { x, y } = source;
+        const top = y - 60;
+        return `M ${x} ${y} C ${x - 40} ${top} ${x + 40} ${top} ${x} ${y}`;
+      }
       if (reciprocalLinks.has(d)) {
         const dx = target.x - source.x;
         const dy = target.y - source.y;

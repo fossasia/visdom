@@ -93,6 +93,56 @@ for (const directed of [true, false]) {
   });
 }
 
+for (const directed of [true, false]) {
+  test(`self-loops are drawn outside their node (directed=${directed})`, async ({
+    page,
+    request,
+  }) => {
+    const env = `network_self_loop_${directed}_${Date.now()}`;
+    const response = await request.post('/events', {
+      data: {
+        eid: env,
+        win: 'network',
+        data: [
+          {
+            type: 'network',
+            content: {
+              nodes: [0, 1].map((name) => ({ name, label: String(name) })),
+              edges: [
+                { source: 0, target: 0, label: 'loop' },
+                { source: 0, target: 1, label: 'single' },
+              ],
+            },
+          },
+        ],
+        opts: { directed, showEdgeLabels: true },
+      },
+    });
+    expect(response.ok()).toBe(true);
+    await page.goto(`/env/${env}`);
+
+    for (const name of ['link', 'edgepath']) {
+      const paths = page.locator(`.Network_Div .${name}`);
+      await expect(paths).toHaveCount(2);
+      await expect
+        .poll(() =>
+          paths.first().evaluate((path) => {
+            if (!path.getAttribute('d')) return 0;
+            const start = path.getPointAtLength(0);
+            const middle = path.getPointAtLength(path.getTotalLength() / 2);
+            return Math.hypot(middle.x - start.x, middle.y - start.y);
+          })
+        )
+        .toBeGreaterThan(20);
+      await expect(paths.nth(1)).toHaveAttribute('d', / L /);
+    }
+    const label = page.locator('.Network_Div .edgelabel').first();
+    await expect
+      .poll(() => label.evaluate((text) => text.getBoundingClientRect().width))
+      .toBeGreaterThan(0);
+  });
+}
+
 test('graphs on the same page keep their own arrows and labels', async ({
   page,
   request,
