@@ -234,6 +234,9 @@ function readCssString(css, start) {
     if (ch === quote) {
       return i + 1;
     }
+    if (ch === '\\n' || ch === '\\r' || ch === '\\f') {
+      return i;
+    }
     i += 1;
   }
   return css.length;

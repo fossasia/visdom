@@ -132,7 +132,12 @@ test.describe('Test Export Env as HTML', () => {
       '<style>.html-lbl{color:rgb(255, 0, 0)}' +
       '.grad{fill:url(\\23 gradient)}' +
       '.qurl{background:url("http://evil.invalid/a)b.png")}' +
+      '.iset{background-image:image-set("http://evil.invalid/i.png" 1x)}' +
+      '.wiset{background-image:-webkit-image-set(' +
+      'url("http://evil.invalid/w.png") 1x)}' +
       '@import "http://evil.invalid/a;b.css";' +
+      '@\\69\r\nmport "https://example.invalid/crlf.css";' +
+      '.crlf{background:u\\72\r\nl(https://example.invalid/crlf.png)}' +
       '@\\69mport "https://example.invalid/esc.css";' +
       '.esc{background:u\\72l(https://example.invalid/esc.png)}\\</style>';
     const svgPayload = [
@@ -141,7 +146,11 @@ test.describe('Test Export Env as HTML', () => {
         '@import url(https://example.invalid/x.css);</style>',
       '<script>window.__xss=true;</script>',
       '<image href="invalid://x" onerror="window.__xss=true" />',
-      '<rect width="220" height="80" fill="#e0f2fe"/>',
+      '<rect id="svg-pres" width="220" height="80" fill="#e0f2fe" ' +
+        'filter="url(http://evil.invalid/f.svg#x)" ' +
+        'cursor="url(http://evil.invalid/c.png), auto"/>',
+      '<rect id="svg-local" width="10" height="10" ' +
+        'fill="url(#local-grad)"/>',
       '<text class="svg-lbl" x="20" y="45">Safe SVG</text>',
       '<foreignObject x="0" y="0" width="200" height="20">',
       '<span>Blocked FO</span></foreignObject>',
@@ -266,6 +275,12 @@ test.describe('Test Export Env as HTML', () => {
           inlineStyle: pc?.querySelector('#inl')?.getAttribute('style') ?? '',
           tblBg:
             pc?.querySelector('#bg-tbl')?.getAttribute('background') ?? null,
+          svgFilter:
+            pc?.querySelector('#svg-pres')?.getAttribute('filter') ?? '',
+          svgCursor:
+            pc?.querySelector('#svg-pres')?.getAttribute('cursor') ?? '',
+          svgLocalFill:
+            pc?.querySelector('#svg-local')?.getAttribute('fill') ?? '',
           svgStyle: pc?.querySelector('svg style')?.textContent || '',
           allStyles,
           htmlStyleColor,
@@ -282,6 +297,9 @@ test.describe('Test Export Env as HTML', () => {
       expect(result.onAttrs).toBe(0);
       expect(result.svgText).toBe('Safe SVG');
       expect(result.badLinkHref).toBeNull();
+      expect(result.svgFilter).not.toContain('evil.invalid');
+      expect(result.svgCursor).not.toContain('evil.invalid');
+      expect(result.svgLocalFill).toBe('url(#local-grad)');
       expect(result.svgStyle).toContain('.svg-lbl');
       expect(result.allStyles.toLowerCase()).not.toContain('@import');
       expect(result.allStyles).not.toContain('example.invalid');
