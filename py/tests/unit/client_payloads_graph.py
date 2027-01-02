@@ -206,7 +206,9 @@ def test_sunburst_rejects_malformed_input(offline_client, kwargs, message):
 
 @requires_assertions
 @pytest.mark.parametrize("key", ["font_size", "size"])
-@pytest.mark.parametrize("value", [0j, 1 + 2j, np.complex128(2 + 0j), float("inf")])
+@pytest.mark.parametrize(
+    "value", [0j, 1 + 2j, np.complex128(2 + 0j), float("inf"), -(10**400)]
+)
 def test_sunburst_rejects_complex_or_nonfinite_font_size(offline_client, key, value):
     with pytest.raises(AssertionError, match="font_size should be a positive number"):
         offline_client.sunburst(
@@ -219,7 +221,9 @@ def test_sunburst_rejects_complex_or_nonfinite_font_size(offline_client, key, va
 
 @requires_assertions
 @pytest.mark.parametrize("key", ["line_width", "marker_width"])
-@pytest.mark.parametrize("value", [0j, 1 + 2j, np.complex128(2 + 0j), float("inf")])
+@pytest.mark.parametrize(
+    "value", [0j, 1 + 2j, np.complex128(2 + 0j), float("inf"), -(10**400)]
+)
 def test_sunburst_rejects_complex_or_nonfinite_line_width(offline_client, key, value):
     with pytest.raises(
         AssertionError, match="line_width should be a nonnegative number"
@@ -230,6 +234,33 @@ def test_sunburst_rejects_complex_or_nonfinite_line_width(offline_client, key, v
             values=np.array([1]),
             opts={key: value},
         )
+
+
+@pytest.mark.parametrize(
+    "key, trace_key, path",
+    [
+        ("font_size", "outsidetextfont", "size"),
+        ("size", "outsidetextfont", "size"),
+        ("line_width", "marker", "width"),
+        ("marker_width", "marker", "width"),
+    ],
+)
+def test_sunburst_accepts_large_positive_integer_opts(
+    capture_send, key, trace_key, path
+):
+    huge = 10**400
+    sent = capture_send(
+        lambda v: v.sunburst(
+            labels=np.array(["a"]),
+            parents=np.array([""]),
+            values=np.array([1]),
+            opts={key: huge},
+        )
+    )
+    if trace_key == "marker":
+        assert trace(sent)["marker"]["line"][path] == huge
+    else:
+        assert trace(sent)[trace_key][path] == huge
 
 
 # ---------------------------------------------------------------- sankey ----
