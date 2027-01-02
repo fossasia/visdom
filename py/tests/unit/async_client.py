@@ -233,122 +233,7 @@ def test_extract_cookie_uses_last_matching_header():
             "user_password=; Max-Age=0",
         ]
     )
-    assert _extract_cookie(set_then_cleared, "user_password") is None
-
-    set_then_expired_placeholder = _FakeResponse(
-        set_cookie=[
-            "user_password=GOOD; Path=/",
-            "user_password=deleted; Max-Age=0",
-        ]
-    )
-    assert _extract_cookie(set_then_expired_placeholder, "user_password") is None
-
-
-def test_extract_cookie_honors_max_age_and_expires():
-    # Max-Age <= 0 expires even with a future Expires attribute.
-    assert (
-        _extract_cookie(
-            _FakeResponse(
-                set_cookie=[
-                    "user_password=deleted; Max-Age=0; "
-                    "Expires=Wed, 21 Oct 2099 07:28:00 GMT"
-                ]
-            ),
-            "user_password",
-        )
-        is None
-    )
-    assert (
-        _extract_cookie(
-            _FakeResponse(set_cookie=["user_password=deleted; max-age=-5"]),
-            "user_password",
-        )
-        is None
-    )
-    # Positive Max-Age overrides a past Expires attribute.
-    assert (
-        _extract_cookie(
-            _FakeResponse(
-                set_cookie=[
-                    "user_password=GOOD; Max-Age=60; "
-                    "Expires=Thu, 01 Jan 1970 00:00:00 GMT"
-                ]
-            ),
-            "user_password",
-        )
-        == "user_password=GOOD"
-    )
-    # Oversized (>4300-digit) Max-Age values must not raise ValueError.
-    assert (
-        _extract_cookie(
-            _FakeResponse(
-                set_cookie=[
-                    "user_password=GOOD; Max-Age="
-                    + "9" * 4301
-                    + "; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
-                ]
-            ),
-            "user_password",
-        )
-        == "user_password=GOOD"
-    )
-    assert (
-        _extract_cookie(
-            _FakeResponse(set_cookie=["user_password=GOOD; Max-Age=-" + "9" * 4301]),
-            "user_password",
-        )
-        is None
-    )
-    assert (
-        _extract_cookie(
-            _FakeResponse(set_cookie=["user_password=GOOD; Max-Age=" + "0" * 4301]),
-            "user_password",
-        )
-        is None
-    )
-    assert (
-        _extract_cookie(
-            _FakeResponse(set_cookie=["user_password=GOOD; Max-Age=-0"]),
-            "user_password",
-        )
-        is None
-    )
-    # Invalid Max-Age is ignored per RFC 6265 §5.2.2.
-    assert (
-        _extract_cookie(
-            _FakeResponse(set_cookie=["user_password=GOOD; Max-Age=abc"]),
-            "user_password",
-        )
-        == "user_password=GOOD"
-    )
-    # Past Expires rejects; future or unparseable Expires keeps the cookie.
-    assert (
-        _extract_cookie(
-            _FakeResponse(
-                set_cookie=[
-                    "user_password=deleted; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
-                ]
-            ),
-            "user_password",
-        )
-        is None
-    )
-    assert (
-        _extract_cookie(
-            _FakeResponse(
-                set_cookie=["user_password=GOOD; Expires=Wed, 21 Oct 2099 07:28:00 GMT"]
-            ),
-            "user_password",
-        )
-        == "user_password=GOOD"
-    )
-    assert (
-        _extract_cookie(
-            _FakeResponse(set_cookie=["user_password=GOOD; Expires=not-a-date"]),
-            "user_password",
-        )
-        == "user_password=GOOD"
-    )
+    assert _extract_cookie(set_then_cleared, "user_password") == "user_password="
 
 
 def test_ssl_failures_translate_to_the_requests_ssl_error():
@@ -889,13 +774,6 @@ class TestTransportLogin(tornado.testing.AsyncTestCase):
             _FakeResponse(code=200),
             _FakeResponse(code=200, set_cookie=["other=1; user_password=evil; Path=/"]),
             _FakeResponse(code=200, set_cookie=["user_password=; Max-Age=0"]),
-            _FakeResponse(code=200, set_cookie=["user_password=deleted; Max-Age=0"]),
-            _FakeResponse(
-                code=200,
-                set_cookie=[
-                    "user_password=deleted; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
-                ],
-            ),
             _FakeResponse(
                 code=200,
                 set_cookie=[

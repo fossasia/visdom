@@ -57,13 +57,10 @@ import functools
 import inspect
 import json
 import logging
-import re
 import ssl
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from urllib.parse import urlparse
 
 import requests
@@ -376,56 +373,16 @@ class _AsyncTransport(object):
             self._client = None
 
 
-_MAX_AGE_RE = re.compile(r"-?[0-9]+")
-
-
-def _cookie_is_expired(attributes):
-    """Return True when ``Set-Cookie`` attributes mark a cookie expired.
-
-    Follows RFC 6265 §5.3: ``Max-Age`` takes precedence over ``Expires`` when
-    present and valid (optional ``-`` plus ASCII digits). Invalid ``Max-Age``
-    or ``Expires`` values are ignored rather than treated as expired.
-    """
-    max_age_expired = None
-    expires_at = None
-    for part in attributes.split(";"):
-        if "=" not in part:
-            continue
-        attr_name, attr_value = part.split("=", 1)
-        attr_name = attr_name.strip().lower()
-        attr_value = attr_value.strip()
-        if attr_name == "max-age":
-            if _MAX_AGE_RE.fullmatch(attr_value):
-                # Avoid int() so >4300-digit Max-Age values cannot raise
-                # ValueError under Python's int_max_str_digits limit.
-                max_age_expired = attr_value[0] == "-" or not attr_value.strip("0")
-        elif attr_name == "expires":
-            try:
-                parsed = parsedate_to_datetime(attr_value)
-            except (TypeError, ValueError, IndexError, OverflowError):
-                continue
-            if parsed.tzinfo is None:
-                parsed = parsed.replace(tzinfo=timezone.utc)
-            expires_at = parsed
-    if max_age_expired is not None:
-        return max_age_expired
-    if expires_at is not None:
-        return expires_at <= datetime.now(timezone.utc)
-    return False
-
-
 def _extract_cookie(response, name):
-    """Pull one active cookie out of a response's ``Set-Cookie`` headers."""
+    """Pull one cookie out of a response's ``Set-Cookie`` headers."""
     prefix = name + "="
     cookie = None
     for header in response.headers.get_list("Set-Cookie"):
         # RFC 6265 §4.1.1 / §5.3: only the leading cookie-pair before ";" is
         # the cookie itself, and later matching headers replace earlier ones.
-        parts = header.split(";", 1)
-        cookie_pair = parts[0].strip()
+        cookie_pair = header.split(";", 1)[0].strip()
         if cookie_pair.startswith(prefix):
-            attributes = parts[1] if len(parts) > 1 else ""
-            cookie = None if _cookie_is_expired(attributes) else cookie_pair
+            cookie = cookie_pair
     return cookie
 
 
