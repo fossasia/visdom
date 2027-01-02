@@ -9,13 +9,7 @@
 
 import './PlotPane.css';
 
-import React, {
-  useCallback,
-  useContext,
-  useEffect,
-  useRef,
-  useState,
-} from 'react';
+import React, { useContext, useEffect, useRef, useState } from 'react';
 const { usePrevious } = require('../util');
 import ApiContext from '../api/ApiContext';
 import { showToast } from '../toasts/toastEvents';
@@ -235,6 +229,89 @@ const keepCameras = (fullLayout, newContent, isUserCamera) => {
   }
 };
 
+// Pairs the old and new items with the same key. A key can repeat, traces may
+// share a name or have none, so the first goes with the first and so on.
+const matchItems = (oldItems, newItems, keyOf) => {
+  const byKey = new Map();
+  for (const item of oldItems || []) {
+    const key = keyOf(item);
+    if (byKey.has(key)) byKey.get(key).push(item);
+    else byKey.set(key, [item]);
+  }
+  return (newItems || [])
+    .map((item) => [byKey.get(keyOf(item))?.shift(), item])
+    .filter(([oldItem, item]) => oldItem && oldItem !== item);
+};
+
+// Plotly ignores anything here that is not a list
+const asList = (value) => (Array.isArray(value) ? value : []);
+
+const MENU_KINDS = ['updatemenus', 'sliders'];
+const menusOf = (content, kind) =>
+  asList(content?.layout?.[kind]).filter(
+    (menu) => menu && typeof menu === 'object'
+  );
+
+// The entries of a dropdown, a row of buttons or a slider
+const menuEntries = (menu) => asList(menu.buttons || menu.steps);
+const menuLabels = (menu) =>
+  menuEntries(menu).map((entry, i) => entry?.label ?? i);
+
+// Whether an entry still does the same, a script may only have renamed it
+const sameAction = (entry, other) =>
+  !!entry?.args &&
+  !!other?.args &&
+  entry.method === other.method &&
+  JSON.stringify(entry.args) === JSON.stringify(other.args);
+
+// Whether the entries of a menu show and hide traces
+const setsVisible = (menu) =>
+  menuEntries(menu).some((entry) => {
+    const change = entry?.args?.[0];
+    return change === 'visible' || change?.visible !== undefined;
+  });
+
+// Pairs the old and new menus that have the most entries in common, the script
+// may have added, removed or renamed some.
+const matchMenus = (oldMenus, newMenus) => {
+  const pairs = [];
+  for (const menu of newMenus) {
+    const entries = menuEntries(menu);
+    const labels = new Set(menuLabels(menu));
+    for (const oldMenu of oldMenus) {
+      const oldEntries = menuEntries(oldMenu);
+      const common = menuLabels(oldMenu).filter(
+        (label, i) => labels.has(label) || sameAction(oldEntries[i], entries[i])
+      ).length;
+      if (common > 0) pairs.push({ oldMenu, menu, common });
+    }
+  }
+  const used = new Set();
+  return pairs
+    .sort((a, b) => b.common - a.common)
+    .filter(({ oldMenu, menu }) => {
+      if (used.has(oldMenu) || used.has(menu)) return false;
+      used.add(oldMenu).add(menu);
+      return true;
+    });
+};
+
+// Where the active entry of the old menu is in the new one. Labels can repeat,
+// and -1 is a button that was switched off.
+const findActive = (oldMenu, menu) => {
+  const { active } = oldMenu;
+  if (active === -1) return active;
+  // a renamed entry can get the label another one had before
+  const [oldEntry, entry] = [oldMenu, menu].map((m) => menuEntries(m)[active]);
+  if (sameAction(oldEntry, entry)) return active;
+  const oldLabels = menuLabels(oldMenu);
+  const isSame = (label) => label === oldLabels[active];
+  const nth = oldLabels.slice(0, active).filter(isSame).length;
+  return [...menuLabels(menu).entries()].filter(([, label]) => isSame(label))[
+    nth
+  ]?.[0];
+};
+
 var PlotPane = (props) => {
   const { contentID, type, selected } = props;
   const isHistory = type === 'plot_history';
@@ -252,6 +329,8 @@ var PlotPane = (props) => {
   );
   const { sendPlotLayoutUpdate, sessionInfo } = useContext(ApiContext);
   const userCameras = useRef({});
+  const drawnValues = useRef(new WeakMap());
+  const pickedValues = useRef(new WeakMap());
   const userDragmode = useRef(undefined);
   const unansweredSaves = useRef([]);
   const seenLayouts = useRef(new WeakSet());
@@ -412,10 +491,10 @@ var PlotPane = (props) => {
       });
   };
 
-  const handlePropertyUpdate = useCallback(
-    () => setPropertyEdits((edits) => edits + 1),
-    []
-  );
+  const handlePropertyUpdate = () => {
+    rememberPicks();
+    setPropertyEdits((edits) => edits + 1);
+  };
 
   const updateHistorySlider = (ev) => {
     setActualSelected(parseInt(ev.target.value));
@@ -455,6 +534,21 @@ var PlotPane = (props) => {
       });
     };
   }, []);
+  // What the user can pick: which traces are shown, and the entry of a menu.
+  // Plotly writes it to the same objects the script sent.
+  const forEachPick = (visit) => {
+    for (const trace of content?.data || []) visit(trace, 'visible');
+    for (const kind of MENU_KINDS) {
+      for (const menu of menusOf(content, kind)) visit(menu, 'active');
+    }
+  };
+  const rememberPicks = () =>
+    forEachPick((item, key) => {
+      if (item[key] === drawnValues.current.get(item)) return;
+      drawnValues.current.set(item, item[key]);
+      pickedValues.current.set(item, item[key]);
+    });
+
   useEffect(() => {
     // The server answers every save with the layout it stored. Put back the
     // edits made since the save that is answered here.
@@ -477,16 +571,45 @@ var PlotPane = (props) => {
     }
 
     if (previousContent && content) {
-      // Retain trace visibility between old and new plots
-      let trace_visibility_by_name = {};
-      let trace_idx = null;
-      for (trace_idx in previousContent.data) {
-        let trace = previousContent.data[trace_idx];
-        trace_visibility_by_name[trace.name] = trace.visible;
+      // Copy what the user picked, unless the script has changed it since
+      const picked = pickedValues.current;
+      const isPicked = (item, key) =>
+        picked.has(item) && picked.get(item) === item[key];
+      const keepPicked = (oldItem, item, key, value) => {
+        if (isPicked(oldItem, key)) {
+          item[key] = value;
+          picked.set(item, value);
+        }
+      };
+      // The traces shown by an entry that is gone may be gone too, keeping the
+      // others hidden would leave the plot empty.
+      let keepVisible = true;
+      for (const kind of MENU_KINDS) {
+        const oldMenus = menusOf(previousContent, kind);
+        const gone = new Set(oldMenus);
+        for (const { oldMenu, menu } of matchMenus(
+          oldMenus,
+          menusOf(content, kind)
+        )) {
+          const active = findActive(oldMenu, menu);
+          if (active === undefined) continue;
+          gone.delete(oldMenu);
+          keepPicked(oldMenu, menu, 'active', active);
+        }
+        for (const menu of gone) {
+          if (isPicked(menu, 'active') && setsVisible(menu)) {
+            keepVisible = false;
+          }
+        }
       }
-      for (trace_idx in content.data) {
-        let trace = content.data[trace_idx];
-        trace.visible = trace_visibility_by_name[trace.name];
+      if (keepVisible) {
+        for (const [oldTrace, trace] of matchItems(
+          previousContent.data,
+          content.data,
+          ({ name }) => name
+        )) {
+          keepPicked(oldTrace, trace, 'visible', oldTrace.visible);
+        }
       }
 
       // Copy user modified zooms only when the axis type has not changed
@@ -524,6 +647,7 @@ var PlotPane = (props) => {
       );
     }
 
+    forEachPick((item, key) => drawnValues.current.set(item, item[key]));
     newPlot();
   }, [
     content,
@@ -582,6 +706,24 @@ var PlotPane = (props) => {
       plotElement.removeListener('plotly_relayout', handleRelayout);
     };
   }, [props.envID, props.id, actualSelected, content]);
+
+  useEffect(() => {
+    const plotElement = plotlyRef.current;
+    if (!plotElement) return;
+
+    const events = [
+      'plotly_restyle',
+      'plotly_update',
+      'plotly_buttonclicked',
+      'plotly_sliderchange',
+    ];
+    for (const event of events) plotElement.on(event, rememberPicks);
+    return () => {
+      for (const event of events) {
+        plotElement.removeListener(event, rememberPicks);
+      }
+    };
+  }, [content]);
 
   useEffect(() => {
     const plotElement = plotlyRef.current;

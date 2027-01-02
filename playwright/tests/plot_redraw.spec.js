@@ -1077,6 +1077,244 @@ test.describe('the view a user picked', () => {
       expect(await ranges()).toEqual(zoomed);
     }
   });
+
+  const shown = (graph) =>
+    graph.evaluate((el) => el._fullData.map((trace) => trace.visible));
+
+  test('stays when a figure with a menu is redrawn', async ({
+    page,
+    request,
+  }) => {
+    // the traces have no name, only the first one is shown at the start
+    const layers = [0, 1, 2];
+    const only = (layer) => layers.map((k) => k === layer);
+    const traces = layers.map((k) => ({
+      type: 'scatter',
+      x: [0, 1],
+      y: [k, k + 1],
+      visible: k === 0,
+    }));
+    const buttons = layers.map((k) => ({
+      label: 'layer ' + k,
+      method: 'update',
+      args: [{ visible: only(k) }],
+    }));
+    const layout = { updatemenus: [{ buttons }] };
+    const send = () => post(request, traces, layout);
+    const graph = page.locator(plotSelector);
+
+    await send();
+    await page.goto('/env/' + eid);
+    await waitForPlotRender(page);
+    await redraw(graph, send);
+    expect(await shown(graph)).toEqual(only(0));
+
+    await graph.locator('.updatemenu-header').click();
+    await graph.locator('.updatemenu-dropdown-button').nth(2).click();
+    await expect.poll(() => shown(graph)).toEqual(only(2));
+    await redraw(graph, send);
+    expect(await shown(graph)).toEqual(only(2));
+    const header = graph.locator('.updatemenu-header');
+    await expect(header).toContainText('layer 2');
+
+    // a menu that is added in front does not get the choice of the other one
+    const scales = ['linear', 'log'].map((type) => ({
+      label: type,
+      method: 'relayout',
+      args: ['yaxis.type', type],
+    }));
+    layout.updatemenus.unshift({ buttons: scales, y: 0.5 });
+    await redraw(graph, send);
+    await expect(header).toContainText(['linear', 'layer 2']);
+
+    // the script renames the entries, for example to show a new score
+    buttons.forEach((button, k) => (button.label = `score ${k}`));
+    await redraw(graph, send);
+    await expect(header).toContainText(['linear', 'score 2']);
+    expect(await shown(graph)).toEqual(only(2));
+
+    // 'score 2' is now the label of another entry
+    buttons.forEach((button, k) => (button.label = `score ${k + 1}`));
+    await redraw(graph, send);
+    await expect(header).toContainText(['linear', 'score 3']);
+    expect(await shown(graph)).toEqual(only(2));
+
+    // without the picked layer, the plot starts the way the script sent it
+    traces.pop();
+    buttons.pop();
+    buttons.forEach(({ args }) => args[0].visible.pop());
+    await redraw(graph, send);
+    await expect(header).toContainText(['linear', 'score 1']);
+    expect(await shown(graph)).toEqual([true, false]);
+
+    // the same when the whole menu is gone
+    await header.nth(1).click();
+    await graph.locator('.updatemenu-dropdown-button').nth(1).click();
+    await expect.poll(() => shown(graph)).toEqual([false, true]);
+    layout.updatemenus.pop();
+    await redraw(graph, send);
+    expect(await shown(graph)).toEqual([true, false]);
+  });
+
+  test('stays when a line is hidden in the properties', async ({
+    page,
+    request,
+  }) => {
+    const lines = ['a', 'b'].map((name) => ({
+      type: 'scatter',
+      name,
+      x: [0, 1],
+      y: [0, 1],
+      visible: true,
+    }));
+    const send = () => post(request, lines, {});
+    const graph = page.locator(plotSelector);
+    await send();
+    await page.goto('/env/' + eid);
+    await waitForPlotRender(page);
+
+    const visible = await openProperty(page, 'visible');
+    await visible.click();
+    await expect.poll(() => shown(graph)).toEqual([false, true]);
+    await redraw(graph, send);
+    expect(await shown(graph)).toEqual([false, true]);
+  });
+
+  test('stays when the menus are not a list', async ({ page, request }) => {
+    const line = (last) => [{ type: 'scatter', x: [0, 1], y: [0, last] }];
+    const menu = { buttons: [{ label: 'a', method: 'skip' }] };
+    const slider = { steps: [{ label: 'a', method: 'skip' }] };
+    const graph = page.locator(plotSelector);
+    await post(request, line(1), { updatemenus: menu, sliders: slider });
+    await page.goto('/env/' + eid);
+    await waitForPlotRender(page);
+
+    const layout = {
+      updatemenus: [{ buttons: { 0: menu.buttons[0] } }, null],
+      sliders: { 0: slider },
+    };
+    await redraw(graph, () => post(request, line(2), layout));
+    expect(await graph.evaluate((el) => el.data[0].y[1])).toBe(2);
+  });
+
+  test('stays on buttons with the same label and on a button that is off', async ({
+    page,
+    request,
+  }) => {
+    const only = (layer) => [0, 1].map((k) => k === layer);
+    const traces = [0, 1].map((k) => ({
+      type: 'scatter',
+      x: [0, 1],
+      y: [k, k + 1],
+      visible: k === 0,
+    }));
+    const layers = [0, 1].map((k) => ({
+      label: 'layer',
+      method: 'update',
+      args: [{ visible: only(k) }],
+    }));
+    const faint = {
+      label: 'faint',
+      method: 'restyle',
+      args: ['opacity', 0.3],
+      args2: ['opacity', 1],
+    };
+    const updatemenus = [
+      { type: 'buttons', buttons: layers },
+      { type: 'buttons', buttons: [faint], y: 0.4 },
+    ];
+    const send = () => post(request, traces, { updatemenus });
+    const graph = page.locator(plotSelector);
+    const active = () =>
+      graph.evaluate((el) => el._fullLayout.updatemenus.map((m) => m.active));
+
+    await send();
+    await page.goto('/env/' + eid);
+    await waitForPlotRender(page);
+    expect(await active()).toEqual([0, 0]);
+
+    const button = graph.locator('.updatemenu-button');
+    await button.nth(1).click();
+    await expect.poll(active).toEqual([1, 0]);
+    await button.nth(2).click();
+    await expect.poll(active).toEqual([1, -1]);
+    await redraw(graph, send);
+    expect(await active()).toEqual([1, -1]);
+    expect(await shown(graph)).toEqual(only(1));
+  });
+
+  test('stays on a slider when a menu with the same labels is added', async ({
+    page,
+    request,
+  }) => {
+    const traces = [{ type: 'scatter', x: [0, 1], y: [0, 1] }];
+    const entries = ['low', 'high'].map((label) => ({ label, method: 'skip' }));
+    const layout = { sliders: [{ steps: entries }] };
+    const send = () => post(request, traces, layout);
+    const graph = page.locator(plotSelector);
+
+    await send();
+    await page.goto('/env/' + eid);
+    await waitForPlotRender(page);
+    const rail = graph.locator('.slider-rail-touch-rect');
+    const { width, height } = await rail.boundingBox();
+    await rail.click({ position: { x: width - 5, y: height / 2 } });
+    await expect
+      .poll(() => graph.evaluate((el) => el.layout.sliders[0].active))
+      .toBe(1);
+
+    layout.updatemenus = [{ buttons: entries }];
+    await redraw(graph, send);
+    const active = await graph.evaluate(({ _fullLayout: layout }) => ({
+      slider: layout.sliders[0].active,
+      menu: layout.updatemenus[0].active,
+    }));
+    expect(active).toEqual({ slider: 1, menu: 0 });
+  });
+
+  test('stays when a line is hidden or shown in the legend', async ({
+    page,
+    request,
+  }) => {
+    const line = (name, visible) => ({
+      type: 'scatter',
+      name,
+      x: [0, 1],
+      y: [0, 1],
+      visible,
+    });
+    const layout = { showlegend: true };
+    // 'constructor' is a name that every object already has
+    const lines = [
+      line('constructor'),
+      line('constructor'),
+      line('lr', 'legendonly'),
+    ];
+    const send = () => post(request, lines, layout);
+    const graph = page.locator(plotSelector);
+    const legend = graph.locator('.legendtoggle');
+
+    // a line that is new in the plot starts the way the script sent it
+    await post(request, lines.slice(0, 2), layout);
+    await page.goto('/env/' + eid);
+    await waitForPlotRender(page);
+    await redraw(graph, send);
+    expect(await shown(graph)).toEqual([true, true, 'legendonly']);
+
+    // only the clicked line is hidden, not the other one with its name
+    await legend.nth(1).click();
+    const hidden = [true, 'legendonly', 'legendonly'];
+    await expect.poll(() => shown(graph)).toEqual(hidden);
+    await redraw(graph, send);
+    expect(await shown(graph)).toEqual(hidden);
+
+    await page.waitForTimeout(600); // not a double click with the last one
+    await legend.nth(2).click();
+    const lrShown = [true, 'legendonly', true];
+    await expect.poll(() => shown(graph)).toEqual(lrShown);
+    await redraw(graph, send);
+    expect(await shown(graph)).toEqual(lrShown);
+  });
 });
 
 test('confusion matrix labels stay on their cells when the categories are reordered', async ({
