@@ -39,12 +39,12 @@ class VisdomKerasLogger(Callback):
     opening a duplicate set of windows for every fit() call.
 
     Passing log_every plots every metric at batch granularity too (one
-    window per metric, titled "<name> (step)"), throttled to one send
-    every log_every batches so large datasets don't flood the server.
-    The step count is global across the whole fit() call, not reset
-    per epoch. Off by default — on_train_batch_end otherwise fires on
-    every batch for every user of this logger regardless of whether
-    they want step-level detail, which is not something to default on.
+    window per metric, titled "<name> (step)"). The logger plots the first
+    available metrics, then waits at least log_every batches between points.
+    With steps_per_execution > 1, Keras provides metrics once per group.
+    Each metric gets at most one point per group, at its last batch index.
+    The step count is global across the whole fit() call. Step-level
+    logging is off by default.
     When enabled, the optimizer's current learning rate is read (not
     computed — it's whatever the optimizer already has) and plotted
     alongside the batch metrics as "lr".
@@ -52,7 +52,7 @@ class VisdomKerasLogger(Callback):
     Each call to viz.line() is a synchronous network request, made on
     the training thread. Pick a log_every large enough that it doesn't
     stall training waiting on the server — 50+ is a reasonable default
-    on GPU; log_every=1 sends a request every single batch.
+    on GPU; log_every=1 plots every batch-end callback that has metrics.
 
     Not thread-safe: _step/_wins/_step_wins have no locking, so calling
     fit() on the same instance from multiple threads can race.
@@ -83,7 +83,7 @@ class VisdomKerasLogger(Callback):
         model.fit(x_train, y_train, validation_data=(x_val, y_val),
                   epochs=10, callbacks=[logger])
 
-        # with per-batch logging + LR tracking, one send every 50 batches
+        # with per-batch logging + LR tracking, at least 50 batches apart
         logger = VisdomKerasLogger(viz, log_every=50)
         model.fit(x_train, y_train, epochs=10, callbacks=[logger])
 
@@ -124,7 +124,10 @@ class VisdomKerasLogger(Callback):
         # redrawn or removed yet; retried on each epoch until they are.
         self._pending_removals = set()
         self._step_wins = {}
+        self._epoch_start_iteration = None
         self._step = 0
+        self._last_log_step = None
+        self._epoch_start_step = 0
 
     @staticmethod
     def _check_experiment_reply(reply, action):
@@ -150,7 +153,10 @@ class VisdomKerasLogger(Callback):
         return True
 
     def on_train_begin(self, logs=None):
+        self._epoch_start_iteration = None
         self._step = 0
+        self._last_log_step = None
+        self._epoch_start_step = 0
         if self._params is not None:
             try:
                 reply = self.viz.experiment(params=self._params, env=self.env)
@@ -168,6 +174,24 @@ class VisdomKerasLogger(Callback):
         self.viz._last_response_status = None
         win = self.viz.line(**kwargs)
         return win if _send_accepted(self.viz, win) else None
+
+    def on_epoch_begin(self, epoch, logs=None):
+        self._epoch_start_step = self._step
+        self._epoch_start_iteration = None
+        if (
+            self.log_every is not None
+            and getattr(self.model, "steps_per_execution", 1) > 1
+        ):
+            optimizer = getattr(self.model, "optimizer", None)
+            if not getattr(optimizer, "gradient_accumulation_steps", None):
+                self._epoch_start_iteration = self._optimizer_iterations()
+
+    def _optimizer_iterations(self):
+        optimizer = getattr(self.model, "optimizer", None)
+        try:
+            return int(optimizer.iterations)
+        except (AttributeError, TypeError, ValueError, NotImplementedError):
+            return None
 
     def on_epoch_end(self, epoch, logs=None):
         if not logs:
@@ -346,18 +370,30 @@ class VisdomKerasLogger(Callback):
         return float(lr)
 
     def on_train_batch_end(self, batch, logs=None):
-        if self.log_every is None or not logs:
+        if self.log_every is None:
             return
-        is_new_run = self._step == 0
-        try:
-            if is_new_run or self._step % self.log_every == 0:
+        # The callback reports the planned group end. The optimizer can tell
+        # us how many batches actually ran, even when the input length is unknown.
+        steps = (self.params or {}).get("steps")
+        reported_batch = batch if steps is None else min(batch, steps - 1)
+        if self._epoch_start_iteration is not None:
+            iterations = self._optimizer_iterations()
+            if iterations is not None:
+                trained_batch = iterations - self._epoch_start_iteration - 1
+                if self._step - self._epoch_start_step <= trained_batch <= batch:
+                    reported_batch = trained_batch
+        self._step = self._epoch_start_step + reported_batch
+        first_point = self._last_log_step is None
+        if logs and (first_point or self._step - self._last_log_step >= self.log_every):
+            self._last_log_step = self._step
+            try:
                 for key, value in logs.items():
-                    self._plot_step(key, value, replace=is_new_run)
+                    self._plot_step(key, value, replace=first_point)
                 lr = self._read_lr()
                 if lr is not None:
-                    self._plot_step("lr", lr, replace=is_new_run)
-        except Exception as e:
-            warnings.warn(
-                "VisdomKerasLogger failed to log step {}: {}".format(self._step, e)
-            )
+                    self._plot_step("lr", lr, replace=first_point)
+            except Exception as e:
+                warnings.warn(
+                    "VisdomKerasLogger failed to log step {}: {}".format(self._step, e)
+                )
         self._step += 1
