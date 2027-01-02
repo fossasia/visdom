@@ -684,6 +684,22 @@ test.describe('Image Pane', () => {
       'CompareMixed_1.png': '89504e',
       'CompareMixed_2.jpg': 'ffd8ff',
     });
+    await page
+      .context()
+      .grantPermissions(['clipboard-read', 'clipboard-write']);
+    await comparePane.getByTitle('export latex').click();
+    await comparePane.getByRole('button', { name: 'Generic' }).press('Enter');
+    await expect
+      .poll(async () => {
+        const snippet = await page.evaluate(() =>
+          navigator.clipboard.readText()
+        );
+        return Array.from(
+          snippet.matchAll(/\\includegraphics\[[^\]]*\]\{([^}]+)\}/g),
+          (match) => match[1]
+        );
+      })
+      .toEqual(downloads.map((dl) => dl.suggestedFilename()));
   });
 
   test('Image Compare Mode: an image linked by URL gets no guessed extension', async ({
