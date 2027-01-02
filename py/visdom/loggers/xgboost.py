@@ -78,6 +78,9 @@ class VisdomXGBLogger(TrainingCallback):
     - inside a search or cross-validation, the fits share one window and the
       latest replaces the one before, as above
 
+    Stale-trace removals are retried on evaluated rounds until acknowledged.
+    A trace becoming active again cancels its pending removal.
+
     A run that logs no evals plots nothing and changes no window. Continuing
     the model it trained still continues the curve.
 
@@ -94,6 +97,8 @@ class VisdomXGBLogger(TrainingCallback):
             datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         )
         self._wins = {}
+        self._traces = set()
+        self._pending_removals = set()
         self._depth = 0
         self._next_round = 0  # round after the last one plotted
         self._fresh = None  # whether this run starts a new curve
@@ -347,6 +352,8 @@ class VisdomXGBLogger(TrainingCallback):
         resumes = start != 0 and self._depth == 0
         if not continues and (self._new_windows or resumes):
             self._wins = {}
+            self._traces.clear()
+            self._pending_removals.clear()
         self._new_windows = False
 
     def after_iteration(self, model, epoch, evals_log):
@@ -358,6 +365,17 @@ class VisdomXGBLogger(TrainingCallback):
         rounds = self._rounds(model)
         step = (self._run_start or 0) + epoch if rounds is None else rounds - 1
         fresh = self._fresh if self._fresh is not None else step == 0
+        active = {
+            (metric_name, data_name)
+            for data_name, metrics in evals_log.items()
+            for metric_name in metrics
+        }
+        if fresh:
+            self._pending_removals.update(self._traces - active)
+        # Reactivation also restores a known trace if another send fails first.
+        self._traces.update(self._pending_removals & active)
+        self._pending_removals.difference_update(active)
+        drawn = set()
         try:
             for data_name, metrics in evals_log.items():
                 for metric_name, log in metrics.items():
@@ -366,6 +384,8 @@ class VisdomXGBLogger(TrainingCallback):
                         value = value[0]
                     win_name = metric_name
                     trace_name = data_name
+                    if self._wins.get(win_name):
+                        drawn.add((win_name, trace_name))
                     if win_name not in self._wins:
                         self._wins[win_name] = self.viz.line(
                             X=[step],
@@ -379,6 +399,8 @@ class VisdomXGBLogger(TrainingCallback):
                                 "showlegend": True,
                             },
                         )
+                        if self._wins[win_name]:
+                            drawn.add((win_name, trace_name))
                     elif fresh:
                         # New run reusing an old window (nested fit, or a
                         # manually reused callback) — replace, don't append.
@@ -401,6 +423,30 @@ class VisdomXGBLogger(TrainingCallback):
                         )
         except Exception as e:
             warnings.warn("VisdomXGBLogger failed to log round {}: {}".format(step, e))
+        for win_name, trace_name in sorted(self._pending_removals):
+            win = self._wins.get(win_name)
+            if not win:
+                continue
+            try:
+                reply = self.viz.line(
+                    X=None,
+                    Y=None,
+                    win=win,
+                    env=self.env,
+                    name=trace_name,
+                    update="remove",
+                )
+                if reply == win:
+                    self._pending_removals.discard((win_name, trace_name))
+            except Exception as e:
+                warnings.warn(
+                    "VisdomXGBLogger failed to remove trace {} from {}: {}".format(
+                        trace_name, win_name, e
+                    )
+                )
+        if fresh:
+            self._traces.intersection_update(active)
+        self._traces.update(drawn)
         if self._fresh is not None:
             self._fresh = False
         self._next_round = step + 1
