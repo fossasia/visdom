@@ -85,5 +85,11 @@ test.describe('Saving over another environment', () => {
     await name.fill(`${target}_copy`);
     await expect(dialog.getByRole('alert')).toHaveCount(0);
     await expect(dialog.getByRole('button', { name: 'Fork' })).toBeEnabled();
+
+    await name.fill(target);
+    await expect(
+      dialog.getByRole('button', { name: 'Replace', exact: true })
+    ).toBeEnabled();
+    await expect(dialog.getByRole('alert')).toHaveCount(0);
   });
 });

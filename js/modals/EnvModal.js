@@ -262,6 +262,7 @@ function EnvModal(props) {
               value={inputText}
               onChange={(ev) => {
                 setInputText(ev.target.value);
+                setConfirmingEnv(null);
               }}
             />
             <button
