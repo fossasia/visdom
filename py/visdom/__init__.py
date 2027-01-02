@@ -884,7 +884,7 @@ def _dashCheck(dash, K):
     return dash
 
 
-def _assert_opts(opts):
+def _assert_opts(opts, *, partial=False):
     remove_nones = ["title"]
     for to_remove in remove_nones:
         if to_remove in opts and opts[to_remove] is None:
@@ -913,11 +913,21 @@ def _assert_opts(opts):
 
     if opts.get("aspectratio") is not None:
         ar = opts.get("aspectratio")
-        assert isinstance(ar, dict) and all(
-            k in ar for k in ("x", "y", "z")
-        ), "aspectratio should be a dict with 'x', 'y' and 'z' keys"
+        assert isinstance(ar, dict), "aspectratio should be a dict"
+        invalid = set(ar) - {"x", "y", "z"}
+        assert not invalid, "aspectratio keys should be in 'x', 'y' and 'z'"
+        if partial:
+            cleaned = {k: v for k, v in ar.items() if v is not None}
+            assert cleaned, "aspectratio needs at least one of 'x', 'y', 'z'"
+            opts["aspectratio"] = cleaned
+            keys = cleaned
+        else:
+            assert all(
+                k in ar for k in ("x", "y", "z")
+            ), "aspectratio should be a dict with 'x', 'y' and 'z' keys"
+            keys = ("x", "y", "z")
         assert all(
-            isnum(ar[k]) and math.isfinite(ar[k]) and ar[k] > 0 for k in ("x", "y", "z")
+            _is_finite_real(ar[k]) and ar[k] > 0 for k in keys
         ), "aspectratio values should be finite positive numbers"
 
     if opts.get("markersymbol"):
@@ -4585,7 +4595,13 @@ class Visdom(object):
         that layout object. Upgrade the Python client and server together to obtain
         this behavior; older peers may retain the previous layout resets.
         """
-        opts = {key: value for key, value in opts.items() if value is not None}
+        if opts is None:
+            opts = {}
+        else:
+            assert isinstance(opts, Mapping), "opts should be a dict"
+            opts = {key: value for key, value in opts.items() if value is not None}
+        _title2str(opts)
+        _assert_opts(opts, partial=True)
         layout = _opts2layout(opts, partial=True)
         # The window may be 3D, where the axes live under ``scene``. Only the
         # axes the opts name are sent; the server merges them into a 3D

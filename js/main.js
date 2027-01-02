@@ -84,6 +84,27 @@ const isComparePage = () => {
   return compare !== -1 && (env === -1 || compare < env);
 };
 
+const paneTitle = (pane) => {
+  if (!pane || pane.title == null) {
+    return '';
+  }
+  const raw =
+    typeof pane.title === 'object' && pane.title.text != null
+      ? pane.title.text
+      : pane.title;
+  if (typeof raw === 'string') {
+    return raw;
+  }
+  if (typeof raw === 'object') {
+    return '';
+  }
+  try {
+    return String(raw);
+  } catch {
+    return '';
+  }
+};
+
 var use_envs = null;
 if (ACTIVE_ENV !== '') {
   if (isComparePage()) {
@@ -120,12 +141,14 @@ const PaneWrapper = React.memo(
     const finalHeight =
       (height !== undefined && height > 0 ? height - 2 : defaultHeight) -
       PANE_TITLE_BAR_HEIGHT;
+    const safeTitle = paneTitle(pane);
 
     return (
       <div ref={ref} style={{ width: '100%', height: '100%' }}>
         <Comp
           key={pane.id}
           {...pane}
+          title={safeTitle}
           envID={envID}
           onClose={onClose}
           onFocus={onFocus}
@@ -887,8 +910,8 @@ const App = () => {
       // Sort out things that were filtered away
       sorted = sorted.sort(function (a, b) {
         let diff =
-          (newPanes[a.i].title.match(filter) != null) -
-          (newPanes[b.i].title.match(filter) != null);
+          (paneTitle(newPanes[a.i]).match(filter) != null) -
+          (paneTitle(newPanes[b.i]).match(filter) != null);
         if (diff != 0) {
           return -diff;
         } else if (layoutID !== DEFAULT_LAYOUT) {
@@ -1122,7 +1145,7 @@ const App = () => {
           throw new Error('unrecognized pane type: ' + pane);
         }
         let panelayout = layoutById.get(id);
-        let isVisible = pane.title.match(filter);
+        let isVisible = paneTitle(pane).match(filter);
 
         var _height = Math.round(h2p(panelayout.h));
         var _width = Math.round(w2p(panelayout.w));
@@ -1217,7 +1240,7 @@ const App = () => {
       if (!li) return;
       paneData[id] = {
         type: pane.type,
-        title: pane.title || pane.type,
+        title: paneTitle(pane) || pane.type,
         content: pane.content,
         selected: pane.selected,
         initW: Math.max(280, Math.round(w2p(li.w))),
