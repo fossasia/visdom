@@ -240,8 +240,11 @@ function renderContent(id, pane, pc) {
 
     const ex = [], ey = [];
     edges.forEach((e) => {
-      const from = e.from ?? (e.source && (e.source.id ?? e.source));
-      const to   = e.to   ?? (e.target && (e.target.id ?? e.target));
+      // D3 swaps edge indices for node objects, which may have no id.
+      const from = e.from
+        ?? (e.source && (e.source.id ?? e.source.index ?? e.source));
+      const to   = e.to
+        ?? (e.target && (e.target.id ?? e.target.index ?? e.target));
       const f = pos[from];
       const t2 = pos[to];
       if (f && t2) { ex.push(f.x, t2.x, null); ey.push(f.y, t2.y, null); }
