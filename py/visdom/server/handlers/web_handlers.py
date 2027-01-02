@@ -822,6 +822,23 @@ class UpdateHandler(BaseHandler):
             )
             return p, ops
 
+        # These options and layout merges cannot change stored trace data.
+        # Keep bounded plots, legends and arbitrary opts on the general path.
+        content = p.get("content")
+        opts = args.get("opts") or {}
+        metadata_only = (
+            p.get("type") == "plot"
+            and isinstance(content, dict)
+            and isinstance(content.get("data"), list)
+            and "old_content" not in p
+            and p.get("max_points") is None
+            and not args.get("data")
+            and not args.get("delete")
+            and args.get("name") is None
+            and isinstance(opts, dict)
+            and set(opts) <= {"title", "caption", "width", "height", "showlegend"}
+        )
+
         # Shallow copy the packet to dynamically capture changes to top-level keys.
         old_p = p.copy()
 
@@ -829,7 +846,12 @@ class UpdateHandler(BaseHandler):
         # and as JSON rather than as arbitrary objects: a pane's content is
         # what the client posted, so there is nothing in it for
         # ``copy.deepcopy``'s generality to protect.
-        if "content" in p:
+        if metadata_only:
+            old_p["content"] = copy_json_data(
+                {key: value for key, value in content.items() if key != "data"}
+            )
+            old_p["content"]["data"] = content["data"]
+        elif "content" in p:
             old_p["content"] = copy_json_data(p["content"])
         if "old_content" in p:
             old_p["old_content"] = copy_json_data(p["old_content"])
@@ -866,7 +888,17 @@ class UpdateHandler(BaseHandler):
         UpdateHandler.bump_version(p)
         p["contentID"] = get_rand_id()
 
-        patch = jsonpatch.make_patch(old_p, p)
+        before, after = old_p, p
+        if metadata_only:
+            # Do not ask JSON Patch to serialize coordinates known to be unchanged.
+            before = dict(
+                old_p,
+                content={k: v for k, v in old_p["content"].items() if k != "data"},
+            )
+            after = dict(
+                p, content={k: v for k, v in p["content"].items() if k != "data"}
+            )
+        patch = jsonpatch.make_patch(before, after)
         return p, patch.patch
 
     @staticmethod
