@@ -346,7 +346,7 @@ class AsyncVisdom:
     ) -> _SendReturn: ...
     async def svg(
         self,
-        svgstr: _OptStr = ...,
+        svgstr: Optional[Union[Text, bytes, bytearray, memoryview]] = ...,
         svgfile: _OptPath = ...,
         win: _OptStr = ...,
         env: _OptStr = ...,
