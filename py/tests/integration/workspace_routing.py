@@ -24,6 +24,7 @@ from visdom.server.handlers.socket_handlers import (
     VisSocketWrapper,
 )
 from visdom.server.workspace_manager import WorkspaceAuthError
+from visdom.utils.server_utils import LazyEnvData
 
 from testutils.http import VisdomHTTPTestCase
 from testutils.sockets import socket_double
@@ -683,6 +684,8 @@ def test_a_full_workspace_refuses_socket_save_all(
         json.loads(m)["data"]["message"] for m in sub.messages if "notification" in m
     ]
     assert told == ["out of storage"]
+    refused = [json.loads(m)["data"] for m in sub.messages if "storage_refused" in m]
+    assert refused == [{"cmd": "save_all", "eid": None, "win": None, "op": None}]
     assert calls == []
 
 
@@ -755,6 +758,19 @@ def test_a_full_workspace_refuses_socket_data_writes(gated_app, inline_executor,
         json.loads(m)["data"]["message"] for m in sub.messages if "notification" in m
     ]
     assert told == ["out of storage"]
+    refused = [json.loads(m)["data"] for m in sub.messages if "storage_refused" in m]
+    expected_refused = {
+        "cmd": msg["cmd"],
+        "eid": msg.get("eid"),
+        "win": msg.get("win"),
+        "op": msg.get("op"),
+    }
+    if msg["cmd"] == "table_edit" and isinstance(msg.get("data"), dict):
+        if "row" in msg["data"]:
+            expected_refused["row"] = msg["data"]["row"]
+        if "col" in msg["data"]:
+            expected_refused["col"] = msg["data"]["col"]
+    assert refused == [expected_refused]
     assert space.state["main"]["reload"] == {}
     assert space.state["main"]["jsons"]["w"]["comment"] == "orig"
     assert space.state["main"]["jsons"]["p"]["content"]["layout"]["title"] == "old"
@@ -762,6 +778,214 @@ def test_a_full_workspace_refuses_socket_data_writes(gated_app, inline_executor,
         "headers": ["c1"],
         "rows": [["v1"]],
     }
+
+
+def test_a_full_workspace_refuses_save_layouts_and_resyncs_layouts(
+    gated_app, inline_executor
+):
+    gated_app.workspace_manager.full["ws-a"] = "out of storage"
+    space = gated_app.workspace_env_manager.space("ws-a")
+    space.set_layouts(json.dumps({"main": {"saved": {"w": [0, 10, 10]}}}))
+    sub = keyed_socket(
+        SocketWrapper, gated_app, {"X-Visdom-Workspace": "alpha", "X-API-KEY": "key-a"}
+    )
+    sub.open()
+    sub.messages.clear()
+
+    asyncio.run(
+        sub.on_message(
+            json.dumps({"cmd": "save_layouts", "data": json.dumps({"main": {}})})
+        )
+    )
+
+    msgs = [json.loads(m) for m in sub.messages]
+    assert [m["data"]["message"] for m in msgs if m["command"] == "notification"] == [
+        "out of storage"
+    ]
+    assert [m["data"] for m in msgs if m["command"] == "storage_refused"] == [
+        {"cmd": "save_layouts", "eid": None, "win": None, "op": None}
+    ]
+    assert [m["data"] for m in msgs if m["command"] == "layout_update"] == [
+        json.dumps({"main": {"saved": {"w": [0, 10, 10]}}})
+    ]
+    assert space.get_layouts() == json.dumps({"main": {"saved": {"w": [0, 10, 10]}}})
+
+
+def test_a_full_workspace_refuses_save_layouts_with_empty_saved_state(
+    gated_app, inline_executor
+):
+    gated_app.workspace_manager.full["ws-a"] = "out of storage"
+    space = gated_app.workspace_env_manager.space("ws-a")
+    space.set_layouts("")
+    sub = keyed_socket(
+        SocketWrapper, gated_app, {"X-Visdom-Workspace": "alpha", "X-API-KEY": "key-a"}
+    )
+    sub.open()
+    sub.messages.clear()
+
+    asyncio.run(
+        sub.on_message(
+            json.dumps(
+                {"cmd": "save_layouts", "data": json.dumps({"main": {"draft": {}}})}
+            )
+        )
+    )
+
+    msgs = [json.loads(m) for m in sub.messages]
+    assert [m["data"] for m in msgs if m["command"] == "storage_refused"] == [
+        {"cmd": "save_layouts", "eid": None, "win": None, "op": None}
+    ]
+    assert [m["data"] for m in msgs if m["command"] == "layout_update"] == ["{}"]
+
+
+def test_a_full_workspace_refuses_layout_item_update_with_unhashable_win(
+    gated_app, inline_executor
+):
+    gated_app.workspace_manager.full["ws-a"] = "out of storage"
+    space = gated_app.workspace_env_manager.space("ws-a")
+    space.state["main"] = {"jsons": {}, "reload": {}}
+    sub = keyed_socket(
+        SocketWrapper, gated_app, {"X-Visdom-Workspace": "alpha", "X-API-KEY": "key-a"}
+    )
+    sub.open()
+    sub.messages.clear()
+
+    asyncio.run(
+        sub.on_message(
+            json.dumps({"cmd": "layout_item_update", "eid": "main", "win": []})
+        )
+    )
+
+    msgs = [json.loads(m) for m in sub.messages]
+    assert [m["data"] for m in msgs if m["command"] == "storage_refused"] == [
+        {"cmd": "layout_item_update", "eid": "main", "win": [], "op": None}
+    ]
+
+
+def test_a_full_workspace_refuses_layout_item_update_and_includes_saved_item(
+    gated_app, inline_executor
+):
+    gated_app.workspace_manager.full["ws-a"] = "out of storage"
+    space = gated_app.workspace_env_manager.space("ws-a")
+    saved_item = {"i": "w", "x": 0, "y": 0, "w": 12, "h": 10}
+    space.state["main"] = {
+        "jsons": {"w": {"type": "text", "content": "hi"}},
+        "reload": {"w": saved_item},
+    }
+    sub = keyed_socket(
+        SocketWrapper, gated_app, {"X-Visdom-Workspace": "alpha", "X-API-KEY": "key-a"}
+    )
+    sub.open()
+    sub.messages.clear()
+
+    asyncio.run(
+        sub.on_message(
+            json.dumps(
+                {
+                    "cmd": "layout_item_update",
+                    "eid": "main",
+                    "win": "w",
+                    "data": {"i": "w", "x": 0, "y": 0, "w": 24, "h": 20},
+                }
+            )
+        )
+    )
+
+    msgs = [json.loads(m) for m in sub.messages]
+    assert [m["data"] for m in msgs if m["command"] == "storage_refused"] == [
+        {
+            "cmd": "layout_item_update",
+            "eid": "main",
+            "win": "w",
+            "op": None,
+            "item": saved_item,
+        }
+    ]
+    assert space.state["main"]["reload"]["w"] == saved_item
+
+
+def test_a_full_workspace_refuses_corrupt_cold_layout_item_update(
+    gated_app, inline_executor, monkeypatch
+):
+    import visdom.server.handlers.socket_handlers as socket_handlers
+
+    async def fail_load(handler, eid):
+        raise ValueError("corrupt env file")
+
+    monkeypatch.setattr(socket_handlers, "ensure_env_loaded", fail_load)
+    gated_app.workspace_manager.full["ws-a"] = "out of storage"
+    space = gated_app.workspace_env_manager.space("ws-a")
+    space.state["main"] = {
+        "jsons": {"w": {"type": "text", "content": "hi"}},
+        "reload": {},
+    }
+    sub = keyed_socket(
+        SocketWrapper, gated_app, {"X-Visdom-Workspace": "alpha", "X-API-KEY": "key-a"}
+    )
+    sub.open()
+    sub.messages.clear()
+
+    asyncio.run(
+        sub.on_message(
+            json.dumps(
+                {
+                    "cmd": "layout_item_update",
+                    "eid": "main",
+                    "win": "w",
+                    "data": {"i": "w", "x": 0, "y": 0, "w": 24, "h": 20},
+                }
+            )
+        )
+    )
+
+    msgs = [json.loads(m) for m in sub.messages]
+    assert [m["data"] for m in msgs if m["command"] == "storage_refused"] == [
+        {
+            "cmd": "layout_item_update",
+            "eid": "main",
+            "win": "w",
+            "op": None,
+        }
+    ]
+
+
+def test_a_full_workspace_refuses_layout_item_update_with_non_dict_reload(
+    gated_app, inline_executor
+):
+    gated_app.workspace_manager.full["ws-a"] = "out of storage"
+    space = gated_app.workspace_env_manager.space("ws-a")
+    space.state["main"] = {
+        "jsons": {"w": {"type": "text", "content": "hi"}},
+        "reload": None,
+    }
+    sub = keyed_socket(
+        SocketWrapper, gated_app, {"X-Visdom-Workspace": "alpha", "X-API-KEY": "key-a"}
+    )
+    sub.open()
+    sub.messages.clear()
+
+    asyncio.run(
+        sub.on_message(
+            json.dumps(
+                {
+                    "cmd": "layout_item_update",
+                    "eid": "main",
+                    "win": "w",
+                    "data": {"i": "w", "x": 0, "y": 0, "w": 24, "h": 20},
+                }
+            )
+        )
+    )
+
+    msgs = [json.loads(m) for m in sub.messages]
+    assert [m["data"] for m in msgs if m["command"] == "storage_refused"] == [
+        {
+            "cmd": "layout_item_update",
+            "eid": "main",
+            "win": "w",
+            "op": None,
+        }
+    ]
 
 
 @pytest.mark.parametrize(
@@ -800,8 +1024,131 @@ def test_a_full_workspace_still_allows_table_deletes(
         json.loads(m)["data"]["message"] for m in sub.messages if "notification" in m
     ]
     assert told == []
+    assert [m for m in sub.messages if "storage_refused" in m] == []
     content = space.state["main"]["jsons"]["t"]["content"]
     if op == "delete_row":
         assert content["rows"] == []
     else:
         assert content["headers"] == ["c2"]
+
+
+@pytest.mark.parametrize(
+    "eid,present,expected_exists,expected_canonical",
+    [
+        ("new_fork", False, False, "new_fork"),
+        ("main", True, True, "main"),
+        ("a/b", True, True, "a_b"),
+        ("main ", True, True, "main"),
+        ("", False, False, ""),
+        (123, False, False, None),
+    ],
+)
+def test_a_full_workspace_refuses_save_and_reports_env_exists(
+    gated_app, inline_executor, eid, present, expected_exists, expected_canonical
+):
+    gated_app.workspace_manager.full["ws-a"] = "out of storage"
+    space = gated_app.workspace_env_manager.space("ws-a")
+    space.state["main"] = {"jsons": {}, "reload": {}}
+    if present and (not isinstance(eid, str) or eid.strip() != "main"):
+        space.state["a_b"] = {"jsons": {}, "reload": {}}
+    sub = keyed_socket(
+        SocketWrapper, gated_app, {"X-Visdom-Workspace": "alpha", "X-API-KEY": "key-a"}
+    )
+    sub.open()
+    sub.messages.clear()
+
+    asyncio.run(
+        sub.on_message(
+            json.dumps({"cmd": "save", "eid": eid, "prev_eid": "main", "data": {}})
+        )
+    )
+
+    msgs = [json.loads(m) for m in sub.messages]
+    expected_entry = {
+        "cmd": "save",
+        "eid": eid,
+        "win": None,
+        "op": None,
+        "prev_eid": "main",
+        "env_exists": expected_exists,
+    }
+    if expected_canonical is not None:
+        expected_entry["canonical_eid"] = expected_canonical
+    assert [m["data"] for m in msgs if m["command"] == "storage_refused"] == [
+        expected_entry
+    ]
+
+
+def test_a_full_workspace_save_refusal_reports_cold_lazy_env_exists(
+    gated_app, inline_executor
+):
+    gated_app.workspace_manager.full["ws-a"] = "out of storage"
+    space = gated_app.workspace_env_manager.space("ws-a")
+    space.state["cold_env"] = LazyEnvData(space.storage, "cold_env")
+    sub = keyed_socket(
+        SocketWrapper, gated_app, {"X-Visdom-Workspace": "alpha", "X-API-KEY": "key-a"}
+    )
+    sub.open()
+    sub.messages.clear()
+
+    asyncio.run(
+        sub.on_message(
+            json.dumps(
+                {"cmd": "save", "eid": "cold_env", "prev_eid": "main", "data": {}}
+            )
+        )
+    )
+
+    msgs = [json.loads(m) for m in sub.messages]
+    assert [m["data"] for m in msgs if m["command"] == "storage_refused"] == [
+        {
+            "cmd": "save",
+            "eid": "cold_env",
+            "win": None,
+            "op": None,
+            "prev_eid": "main",
+            "env_exists": True,
+            "canonical_eid": "cold_env",
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "cmd,seq,expected_seq",
+    [
+        ("update_comment", 7, 7),
+        ("table_edit", 0, 0),
+        ("layout_item_update", 3, 3),
+        ("update_comment", True, None),
+        ("update_comment", "7", None),
+        ("update_comment", 7.5, None),
+    ],
+)
+def test_a_full_workspace_refusal_echoes_only_integer_seq(
+    gated_app, inline_executor, cmd, seq, expected_seq
+):
+    gated_app.workspace_manager.full["ws-a"] = "out of storage"
+    space = gated_app.workspace_env_manager.space("ws-a")
+    space.state["main"] = {"jsons": {}, "reload": {}}
+    sub = keyed_socket(
+        SocketWrapper, gated_app, {"X-Visdom-Workspace": "alpha", "X-API-KEY": "key-a"}
+    )
+    sub.open()
+    sub.messages.clear()
+
+    payload = {"cmd": cmd, "eid": "main", "win": "w1", "seq": seq}
+    if cmd == "table_edit":
+        payload["op"] = "edit_cell"
+        payload["data"] = {"row": 0, "col": 0, "value": "x"}
+    else:
+        payload["data"] = "draft"
+
+    asyncio.run(sub.on_message(json.dumps(payload)))
+
+    msgs = [json.loads(m) for m in sub.messages]
+    refused = [m["data"] for m in msgs if m["command"] == "storage_refused"]
+    assert len(refused) == 1
+    if expected_seq is None:
+        assert "seq" not in refused[0]
+    else:
+        assert refused[0]["seq"] == expected_seq

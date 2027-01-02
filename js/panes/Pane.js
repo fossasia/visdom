@@ -39,8 +39,10 @@ var Pane = forwardRef((props, ref) => {
   const [commentOpen, setCommentOpen] = useState(false);
   const [commentText, setCommentText] = useState(props.comment || '');
   const commentSaveTimeout = useRef(null);
+  const commentTextareaRef = useRef(null);
   const isEditingComment = useRef(false);
   const latestCommentTextRef = useRef(commentText);
+  const commentEditSeqRef = useRef(0);
 
   useEffect(() => {
     if (!isEditingComment.current) {
@@ -50,26 +52,45 @@ var Pane = forwardRef((props, ref) => {
   }, [props.comment]);
 
   useEffect(() => {
+    if (!props._commentResetKey) return;
+    const isStaleRefusal =
+      props._commentResetSeq != null
+        ? props._commentResetSeq !== commentEditSeqRef.current
+        : commentSaveTimeout.current !== null;
+    if (isStaleRefusal) return;
+    clearTimeout(commentSaveTimeout.current);
+    commentSaveTimeout.current = null;
+    isEditingComment.current =
+      document.activeElement === commentTextareaRef.current;
+    setCommentText(props.comment || '');
+    latestCommentTextRef.current = props.comment || '';
+  }, [props._commentResetKey]);
+
+  useEffect(() => {
     return () => {
       if (commentSaveTimeout.current) {
-        flushCommentSave(latestCommentTextRef.current);
+        flushCommentSave(
+          latestCommentTextRef.current,
+          commentEditSeqRef.current
+        );
       }
     };
   }, []);
 
-  const flushCommentSave = (value) => {
+  const flushCommentSave = (value, seq) => {
     clearTimeout(commentSaveTimeout.current);
     commentSaveTimeout.current = null;
-    sendCommentUpdate(props.envID, id, value);
+    sendCommentUpdate(props.envID, id, value, seq);
   };
 
   const handleCommentChange = (ev) => {
     const value = ev.target.value;
+    const editSeq = ++commentEditSeqRef.current;
     setCommentText(value);
     latestCommentTextRef.current = value;
     clearTimeout(commentSaveTimeout.current);
     commentSaveTimeout.current = setTimeout(() => {
-      flushCommentSave(value);
+      flushCommentSave(value, editSeq);
     }, COMMENT_SAVE_DEBOUNCE_MS);
   };
 
@@ -220,6 +241,7 @@ var Pane = forwardRef((props, ref) => {
         {commentEnabled && commentOpen && (
           <div className="comment-panel">
             <textarea
+              ref={commentTextareaRef}
               className="comment-textarea"
               placeholder="Add a note for this pane..."
               value={commentText}
@@ -228,7 +250,7 @@ var Pane = forwardRef((props, ref) => {
               }}
               onBlur={() => {
                 isEditingComment.current = false;
-                flushCommentSave(commentText);
+                flushCommentSave(commentText, commentEditSeqRef.current);
               }}
               onChange={handleCommentChange}
               readOnly={!!sessionInfo?.readonly}
@@ -251,6 +273,7 @@ Pane = React.memo(Pane, (props, nextProps) => {
   else if (props.children !== nextProps.children) return false;
   else if (props.isFocused !== nextProps.isFocused) return false;
   else if (props.comment !== nextProps.comment) return false;
+  else if (props._commentResetKey !== nextProps._commentResetKey) return false;
   return true;
 });
 

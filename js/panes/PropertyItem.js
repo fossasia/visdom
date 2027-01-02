@@ -22,12 +22,20 @@ const NUMBER_PARTIAL = /^[-+]?([0-9]+(\.[0-9]*)?|\.[0-9]*)?([eE][-+]?[0-9]*)?$/;
 const NUMBER_FULL = /^[-+]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][-+]?[0-9]+)?$/;
 
 function EditablePropertyText(props) {
-  const { value, validateHandler, submitHandler, blurStopPropagation } = props;
+  const {
+    value,
+    validateHandler,
+    submitHandler,
+    blurStopPropagation,
+    resetKey,
+    resetSeq,
+  } = props;
 
   // state varibles
   // --------------
   const textInput = useRef();
   const previewRef = useRef();
+  const editSeqRef = useRef(0);
   const [actualValue, setActualValue] = useState(value);
   const [isEdited, setIsEdited] = useState(false);
 
@@ -42,7 +50,10 @@ function EditablePropertyText(props) {
   const handleChange = (event) => {
     let newValue = event.target.value;
     if (validateHandler && !validateHandler(newValue)) event.preventDefault();
-    else setActualValue(newValue);
+    else {
+      editSeqRef.current += 1;
+      setActualValue(newValue);
+    }
   };
 
   // focus / blur toggles edit mode & blur saves the state
@@ -51,7 +62,10 @@ function EditablePropertyText(props) {
   };
   const onBlur = (event) => {
     setIsEdited(false);
-    if (submitHandler && submitHandler(actualValue) === false)
+    if (
+      submitHandler &&
+      submitHandler(actualValue, editSeqRef.current) === false
+    )
       setActualValue(value);
 
     // prevents the pane to drop focus
@@ -82,6 +96,13 @@ function EditablePropertyText(props) {
   useEffect(() => {
     if (!isEdited) setActualValue(value);
   }, [value]);
+
+  useEffect(() => {
+    if (!resetKey) return;
+    if (resetSeq != null && resetSeq !== editSeqRef.current) return;
+    setActualValue(value);
+    setIsEdited(document.activeElement === textInput.current);
+  }, [resetKey]);
 
   useEffect(() => {
     if (isEdited) textInput.current?.focus();
@@ -131,7 +152,15 @@ function EditablePropertyText(props) {
 // this component abstracts several types of inputs
 // (text, number, button, checkbox, select) to a common API
 function PropertyItem(props) {
-  const { propId, type, value, values, blurStopPropagation } = props;
+  const {
+    propId,
+    type,
+    value,
+    values,
+    blurStopPropagation,
+    resetKey,
+    resetSeq,
+  } = props;
 
   // by default, this item has no real function & needs to be replaced when used
   const updateValue = props.updateValue || (() => {});
@@ -143,23 +172,27 @@ function PropertyItem(props) {
       return (
         <EditablePropertyText
           value={value}
-          submitHandler={(value) => updateValue(propId, value)}
+          submitHandler={(value, seq) => updateValue(propId, value, seq)}
           blurStopPropagation={blurStopPropagation}
+          resetKey={resetKey}
+          resetSeq={resetSeq}
         />
       );
     case 'number':
       return (
         <EditablePropertyText
           value={value}
-          submitHandler={(value) => {
+          submitHandler={(value, seq) => {
             // an incomplete or overflowing number is not sent; the field
             // reverts instead, as it does when updateValue rejects a value
             if (!NUMBER_FULL.test(value) || !Number.isFinite(Number(value)))
               return false;
-            return updateValue(propId, value);
+            return updateValue(propId, value, seq);
           }}
           validateHandler={(value) => NUMBER_PARTIAL.test(value)}
           blurStopPropagation={blurStopPropagation}
+          resetKey={resetKey}
+          resetSeq={resetSeq}
         />
       );
     case 'button':

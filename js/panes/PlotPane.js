@@ -254,7 +254,20 @@ var PlotPane = (props) => {
   const userCameras = useRef({});
   const userDragmode = useRef(undefined);
   const unansweredSaves = useRef([]);
+  const plotEditSeqRef = useRef(0);
+  const processedPlotResetEventsRef = useRef(new WeakSet());
   const seenLayouts = useRef(new WeakSet());
+  const lastLayoutRef = useRef(null);
+  const syncLastLayout = () => {
+    const prevLayoutPair = lastLayoutRef.current;
+    if (!prevLayoutPair) return;
+    lastLayoutRef.current = null;
+    for (const key of Object.keys(prevLayoutPair.plotly)) {
+      if (key !== 'shapes' && key !== 'annotations') {
+        prevLayoutPair.source[key] = prevLayoutPair.plotly[key];
+      }
+    }
+  };
   const redrawn = useRef(Promise.resolve(true));
   const pendingOperations = useRef(new Set());
   const plotGeneration = useRef(0);
@@ -280,14 +293,15 @@ var PlotPane = (props) => {
 
   const frame = isHistory ? actualSelected : undefined;
 
-  // Save an edit, and remember it until the server answers, together with the
-  // unanswered edits before it.
+  // Save an edit, keeping only its own serialized patch keys so refusing an
+  // earlier save never poisons surviving edits.
   const saveLayout = (patch) => {
     const saves = unansweredSaves.current;
-    const edited = { ...saves.findLast((s) => s.frame === frame)?.edited };
-    for (const key in patch) edited[key] = JSON.stringify(patch[key]);
-    saves.push({ frame, edited });
-    sendPlotLayoutUpdate(props.envID, props.id, patch, frame);
+    const seq = ++plotEditSeqRef.current;
+    const serializedPatch = {};
+    for (const key in patch) serializedPatch[key] = JSON.stringify(patch[key]);
+    saves.push({ frame, seq, patch: serializedPatch });
+    sendPlotLayoutUpdate(props.envID, props.id, patch, frame, seq);
   };
 
   const annotations = useAnnotations({
@@ -456,25 +470,58 @@ var PlotPane = (props) => {
     };
   }, []);
   useEffect(() => {
-    // The server answers every save with the layout it stored. Put back the
-    // edits made since the save that is answered here.
+    if (!props._plotResetKey) return;
+    if (Array.isArray(props._plotResetEvents)) {
+      for (const ev of props._plotResetEvents) {
+        if (processedPlotResetEventsRef.current.has(ev)) continue;
+        processedPlotResetEventsRef.current.add(ev);
+        if (ev.seq != null) {
+          unansweredSaves.current = unansweredSaves.current.filter(
+            (save) => save.seq !== ev.seq
+          );
+        } else {
+          unansweredSaves.current = [];
+        }
+      }
+    } else {
+      unansweredSaves.current = [];
+    }
+  }, [props._plotResetKey, props._plotResetEvents]);
+
+  useEffect(() => {
+    // The server answers every save with the layout it stored. Drop answered
+    // edits and keep newer unanswered ones only in unansweredSaves so
+    // content.layout remains the server truth for storage-refusal rollback.
     const layout = content?.layout;
-    if (layout && !seenLayouts.current.has(layout)) {
+    if (content && layout === undefined) {
+      if (content !== previousContent) {
+        unansweredSaves.current = unansweredSaves.current.filter(
+          (save) => save.frame !== frame
+        );
+      }
+    } else if (layout && !seenLayouts.current.has(layout)) {
       seenLayouts.current.add(layout);
       const isOfFrame = (save) => save.frame === frame;
       const saves = unansweredSaves.current.filter(isOfFrame);
-      const answered = saves.findLastIndex(({ edited }) =>
-        Object.entries(edited).every(
-          ([key, value]) => JSON.stringify(layout[key]) === value
-        )
-      );
+      const folded = {};
+      let answered = -1;
+      for (let i = 0; i < saves.length; i++) {
+        Object.assign(folded, saves[i].patch);
+        if (
+          Object.entries(folded).every(
+            ([key, value]) => JSON.stringify(layout[key]) === value
+          )
+        ) {
+          answered = i;
+        }
+      }
       const newer = answered === -1 ? [] : saves.slice(answered + 1);
-      const edited = newer.at(-1)?.edited;
-      for (const key in edited) layout[key] = JSON.parse(edited[key]);
       unansweredSaves.current = unansweredSaves.current
         .filter((save) => !isOfFrame(save))
         .concat(newer);
     }
+
+    syncLastLayout();
 
     if (previousContent && content) {
       // Retain trace visibility between old and new plots
@@ -491,7 +538,11 @@ var PlotPane = (props) => {
 
       // Copy user modified zooms only when the axis type has not changed
       const prevLayout = previousContent.layout || {};
-      const nextLayout = content.layout || (content.layout = {});
+      if (!content.layout) {
+        content.layout = {};
+        seenLayouts.current.add(content.layout);
+      }
+      const nextLayout = content.layout;
       const fullLayout = plotlyRef.current?._fullLayout;
       const extraAxes = (content.data || [])
         .flatMap((trace) => [trace?.xaxis, trace?.yaxis])
@@ -528,6 +579,8 @@ var PlotPane = (props) => {
   }, [
     content,
     props.version,
+    props._plotResetKey,
+    props._plotResetEvents,
     actualSelected,
     smoothWidgetActive,
     smoothvalue,
@@ -567,13 +620,6 @@ var PlotPane = (props) => {
         );
       }
 
-      if (content && content.layout) {
-        content.layout.shapes = shapes;
-        if (patch.annotations) {
-          content.layout.annotations = patch.annotations;
-        }
-      }
-
       saveLayout(patch);
     };
 
@@ -601,6 +647,7 @@ var PlotPane = (props) => {
 
   const newPlot = () => {
     if (!content || !content.data) return;
+    syncLastLayout();
     var data = content.data;
 
     // add smoothed line plots for existing line plots
@@ -663,8 +710,13 @@ var PlotPane = (props) => {
     }
 
     // required for Plotly.react to register the update
-    const layout = content.layout || (content.layout = {});
-    content.layout.datarevision = props.version + '_' + actualSelected;
+    if (!content.layout) {
+      content.layout = {};
+      seenLayouts.current.add(content.layout);
+    }
+    const layout = content.layout;
+    content.layout.datarevision =
+      props.version + '_' + actualSelected + '_' + (props._plotResetKey || 0);
 
     // Adjust top margin and title position
     layout.margin = layout.margin || {};
@@ -686,11 +738,34 @@ var PlotPane = (props) => {
       layout.margin.b = Math.max(layout.margin.b || 60, 100);
     }
 
+    // Isolate shapes and annotations from content.layout for storage-refusal
+    // rollback; sync all other Plotly-mutated keys (axes, polar, geo, map,
+    // ternary, etc.) back onto source before each redraw so zoom/pan survives.
+    const pendingEdited = unansweredSaves.current
+      .filter((s) => s.frame === frame)
+      .reduce((acc, s) => Object.assign(acc, s.patch), {});
+    const layoutForPlotly = {
+      ...layout,
+      shapes:
+        pendingEdited.shapes !== undefined
+          ? JSON.parse(pendingEdited.shapes)
+          : layout.shapes
+            ? JSON.parse(JSON.stringify(layout.shapes))
+            : undefined,
+      annotations:
+        pendingEdited.annotations !== undefined
+          ? JSON.parse(pendingEdited.annotations)
+          : layout.annotations
+            ? JSON.parse(JSON.stringify(layout.annotations))
+            : undefined,
+    };
+    lastLayoutRef.current = { source: layout, plotly: layoutForPlotly };
+
     // draw / redraw plot with layout-options
     redrawn.current = Plotly.react(
       plotlyRef.current,
       data.concat(smooth_data),
-      content.layout,
+      layoutForPlotly,
       {
         displaylogo: false,
         doubleClick: 'reset',
@@ -822,6 +897,9 @@ PlotPane = React.memo(PlotPane, (props, nextProps) => {
   else if (props.h !== nextProps.h || props.w !== nextProps.w) return false;
   else if (props.comment !== nextProps.comment) return false;
   else if (props.isFocused !== nextProps.isFocused) return false;
+  else if (props._plotResetKey !== nextProps._plotResetKey) return false;
+  else if (props._plotResetEvents !== nextProps._plotResetEvents) return false;
+  else if (props._commentResetKey !== nextProps._commentResetKey) return false;
   return true;
 });
 

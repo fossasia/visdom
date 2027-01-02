@@ -355,10 +355,6 @@ const useAnnotations = ({
     );
     trackOperation(Plotly.relayout(plotElement, { annotations: positioned }));
 
-    if (content && content.layout) {
-      content.layout.annotations = positioned;
-    }
-
     saveLayout({ annotations: positioned });
   };
 

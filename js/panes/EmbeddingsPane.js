@@ -43,6 +43,8 @@ class EmbeddingsPane extends React.Component {
     )
       return true;
     if (this.props.isFocused !== nextProps.isFocused) return true;
+    if (this.props._commentResetKey !== nextProps._commentResetKey) return true;
+    if (this.props.comment !== nextProps.comment) return true;
     if (this.state.exportError !== nextState.exportError) return true;
     return false;
   }

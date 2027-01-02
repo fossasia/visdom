@@ -251,6 +251,11 @@ const ApiProvider = ({ children }) => {
           duration: cmd.data.duration,
         });
         break;
+      case 'storage_refused':
+        if (apiHandlers.current.onStorageRefused) {
+          apiHandlers.current.onStorageRefused(cmd.data);
+        }
+        break;
 
       default:
         // eslint-disable-next-line no-console
@@ -408,27 +413,30 @@ const ApiProvider = ({ children }) => {
   // Update the pane layout item in the backend.
   const sendPaneLayoutUpdate = (
     envID,
-    { i, h, w, x, y, moved, static: staticBool }
+    { i, h, w, x, y, moved, static: staticBool },
+    seq
   ) => {
     sendSocketMessage({
       cmd: 'layout_item_update',
       eid: envID,
       win: i,
       data: { i, h, w, x, y, moved, static: staticBool },
+      ...(seq !== undefined ? { seq } : {}),
     });
   };
 
-  const sendPlotLayoutUpdate = (envID, win, layoutPatch, frame) => {
+  const sendPlotLayoutUpdate = (envID, win, layoutPatch, frame, seq) => {
     sendSocketMessage({
       cmd: 'update_plot_layout',
       eid: envID,
       win: win,
       data: layoutPatch,
       frame: frame,
+      ...(seq !== undefined ? { seq } : {}),
     });
   };
 
-  const sendCommentUpdate = (envID, win, comment) => {
+  const sendCommentUpdate = (envID, win, comment, seq) => {
     if (win === null || sessionInfo.readonly) {
       return;
     }
@@ -437,10 +445,11 @@ const ApiProvider = ({ children }) => {
       eid: envID,
       win: win,
       data: comment,
+      ...(seq !== undefined ? { seq } : {}),
     });
   };
 
-  const sendTableEdit = (envID, win, op, data) => {
+  const sendTableEdit = (envID, win, op, data, seq) => {
     if (win === null || sessionInfo.readonly) {
       return;
     }
@@ -450,6 +459,7 @@ const ApiProvider = ({ children }) => {
       win: win,
       op: op,
       data: data,
+      ...(seq !== undefined ? { seq } : {}),
     });
   };
 
